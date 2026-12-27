@@ -57,6 +57,8 @@ rem game
 echo [3/3] Game code
 echo       first build recompiles %GAME_XEX%, expect 30 to 90 minutes ...
 cmake --build out\build\release || goto :fail
+rem the game's shaders and pipeline keys, only where newer than what the game has added
+if exist share\* xcopy /d /y /q /i share\* "%OUT%\share\" >nul || goto :fail
 rem the configure step wrote the exe's name from config\game.toml
 set /p GAME_EXE=<out\build\release\game_exe.txt
 
