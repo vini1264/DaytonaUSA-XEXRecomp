@@ -8,6 +8,7 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 > This project does not include any game assets. You must provide the files from your own legally acquired copy of the game to install or build.
 
 ## Installation
+The latest version of [DaytonaUSA-XEXRecomp](https://github.com/vini1264/DaytonaUSA-XEXRecomp/releases) can be found in the Releases page.
 
 - Put your game files in the `assets` folder. This can be the XBLA pack, or the extracted data files.
 - Run `DAYTONAUSA.exe`. The first start compiles the game's code for your PC, this only happens once.
