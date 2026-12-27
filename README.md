@@ -12,6 +12,8 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 - Put your game files in the `assets` folder. This can be the XBLA pack, or the extracted data files.
 - Run `DAYTONAUSA.exe`. The first start compiles the game's code for your PC, this only happens once.
 - Recomp settings can be adjusted through the Settings overlay, which is opened with F10, or Back and Start together on a controller. Display, Graphics, General and the keyboard's keys are also in the main menu, under Recomp Settings.
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/5199954d-ece5-464e-b3f7-614277619388" />
+
 
 ## Features
 
@@ -80,7 +82,7 @@ Place your extracted game data files in the `assets` folder. `default.xex` must 
 Install Visual Studio 2022 with **Desktop development with C++**, **C++ Clang tools for Windows** and **C++ CMake tools for Windows** (`build.bat` offers to add the last two).
 
 ### 4. Build the Project
-Run `build.bat`. The first build recompiles the game and takes a while. The exe is written to `out\build\release`.
+Run `build.bat` (needs 7-Zip on the PATH). The first build recompiles the game and takes a while. The exe is written to `out\build\release`.
 
 ## Credits
 
