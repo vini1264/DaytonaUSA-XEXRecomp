@@ -83,7 +83,7 @@ Place your extracted game data files in the `assets` folder. `default.xex` must 
 Install Visual Studio 2022 with **Desktop development with C++**, **C++ Clang tools for Windows** and **C++ CMake tools for Windows** (`build.bat` offers to add the last two).
 
 ### 4. Build the Project
-Run `build.bat` (needs 7-Zip on the PATH). The first build recompiles the game and takes a while. The exe is written to `out\build\release`.
+Run `build.bat`. The first build recompiles the game and takes a while. The exe is written to `out\build\release`.
 
 ## Credits
 
