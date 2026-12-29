@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "core/draw_lock.h"
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/compiler.h"
@@ -116,7 +117,7 @@ constexpr uint32_t kResolveClearDepth = 0x200;
 constexpr uint32_t kQueryOcclusion = 9;
 constexpr uint32_t kHrPending = 1;  // S_FALSE
 
-std::recursive_mutex g_lock;
+DrawLock g_lock;
 std::unique_ptr<gpu::Backend> g_backend;
 
 // fences pass as the render thread runs past them where the library's waits on one are known
@@ -890,7 +891,7 @@ void AddCleanRuns(const GpuLoad& l, const uint64_t dirty[2], std::vector<GpuLoad
             uint32_t from = std::max(r, stage_first + g * kGroup);
             uint32_t to = std::min(stage_end, stage_first + (g + run) * kGroup);
             uint32_t address = l.address + (from - l.first) * kRegBytes;
-            bool joins = !out.empty() && out.back().predicate == l.predicate &&
+            bool joins = !out.empty() && out.back().predicate == l.predicate && out.back().room == l.room &&
                          out.back().first + out.back().count == from &&
                          out.back().address + out.back().count * kRegBytes == address;
             if (joins) {

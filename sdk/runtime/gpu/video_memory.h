@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <vector>
 
 #include "kernel/memory.h"
 
@@ -80,6 +81,31 @@ bool DrawnOver(const Targets& targets, const Target& t, Tiles tiles) {
         uint32_t start = later.surface.base;
         return later.used > t.used && start < last && first < start + tiles(later);
     });
+}
+
+// A title that streams leaves textures behind at every address it used. Of those unused this many bytes stay, as the
+// title holds them, and the longest unused go; one drawn again is made from guest memory
+constexpr uint64_t kUnusedTextureBytes = 128ull << 20;
+
+// let_go gets each texture that goes; true when any did
+template <class Textures, class Bytes, class LetGo>
+bool ReleaseTextures(Textures& textures, uint64_t presents, Bytes size_of, LetGo let_go) {
+    std::vector<typename Textures::iterator> unused;
+    uint64_t bytes = 0;
+    for (auto it = textures.begin(); it != textures.end(); ++it) {
+        if (presents - it->second.checked <= kKeptUnused) continue;
+        unused.push_back(it);
+        bytes += size_of(it->second);
+    }
+    if (bytes <= kUnusedTextureBytes) return false;
+    std::sort(unused.begin(), unused.end(), [](auto a, auto b) { return a->second.checked < b->second.checked; });
+    for (auto it : unused) {
+        if (bytes <= kUnusedTextureBytes) break;
+        bytes -= size_of(it->second);
+        let_go(it->second);
+        textures.erase(it);
+    }
+    return true;
 }
 
 }  // namespace gpu

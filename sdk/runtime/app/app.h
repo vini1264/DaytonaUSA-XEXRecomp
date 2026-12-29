@@ -62,6 +62,7 @@ struct Settings {
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
     bool achievement_notification = true;  // the F10 panel's popup, games with their own menu draw theirs
+    bool trial_version = false;        // an arcade game starts as its free trial
     uint32_t language = 0;             // 0 the Windows display language when the game has it, else a Language
     std::string gamertag;                  // the profile's name, empty until the player gives one
     std::string join_ip;                   // system link: a host past the LAN the session search also asks
@@ -134,6 +135,7 @@ void OpenGameWindow(bool apply = true);  // any thread but the window thread's; 
 [[noreturn]] void HandOver(const std::filesystem::path& exe);  // any thread: starts exe, exits once it has drawn
 void HoldHandedFrame();  // window thread, at launch: notes a handover, the game window starts hidden
 bool HandingOver();
+inline void (*g_carry_popup)() = nullptr;  // set by the panel: its achievement popups go on in the new process
 void HandoverSwap();     // each Swap: opens the game window once the title has drawn, lets the old instance go
 
 // achievement_pictures.cpp: the title's, for ImGui to draw. At boot, before a renderer takes ImGui's texture

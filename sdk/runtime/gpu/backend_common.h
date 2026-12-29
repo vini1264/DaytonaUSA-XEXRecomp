@@ -148,7 +148,14 @@ struct ResolveShift {
     uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
     uint32_t float10 = 0;  // of slots, Resolved::float10 ones (DrawConstants::float10_ps)
+    uint32_t half = 0;     // of slots, 16 bit floats read as their bits (DrawConstants::float10_ps)
     float shift = 0;
+    uint32_t screens = 0;  // of slots, colour resolves past scale 1
+    uint32_t soft = 0;     // of screens, Resolved::soft ones
+    uint32_t width = 0;    // the largest of screens as fetched, title texels
+    uint32_t height = 0;
+    uint32_t soft_width = 0;  // the largest of soft
+    uint32_t soft_height = 0;
 };
 
 // slot reads a 2D resolve at scale: host texel i holds title position i / scale, the console's texel i title position
@@ -158,6 +165,27 @@ inline void AddResolve(ResolveShift& r, uint32_t slot, float scale, bool point, 
     if (point) r.point |= 1u << slot;
     if (point && depth) r.depth |= 1u << slot;
     r.shift = (scale - 1) / 2;
+}
+
+inline void NoteScreen(ResolveShift& r, const xenos::TextureFetch& t, bool soft, uint32_t slot) {
+    r.screens |= 1u << slot;
+    r.width = std::max(r.width, t.width);
+    r.height = std::max(r.height, t.height);
+    if (!soft) return;
+    r.soft |= 1u << slot;
+    r.soft_width = std::max(r.soft_width, t.width);
+    r.soft_height = std::max(r.soft_height, t.height);
+}
+
+// a draw into w by h title pixels: its upscaled colour resolves read filtered take wide taps, and blur taps when
+// the shader reads a soft one more than once. True when it shrinks one or reads a soft one at its size: soft too
+inline bool WidenTaps(const ResolveShift& r, uint32_t taps, uint32_t w, uint32_t h, DrawConstants& c) {
+    c.wide_ps = r.screens & ~r.point;
+    c.wide_scale = 2 * r.shift + 1;
+    c.blur_ps = c.wide_ps & r.soft & taps;
+    bool shrinks = c.wide_ps && (r.width > w || r.height > h);
+    bool grows = w > r.soft_width && h > r.soft_height;
+    return shrinks || (r.soft && !grows);
 }
 
 inline uint32_t PhysicalOf(uint32_t address) { return address & (mem::kPhysicalSize - 1); }
@@ -187,6 +215,26 @@ typename Targets::mapped_type* DrawnAs1x(Targets& targets, const TargetBase& src
     return newer ? &made->second : nullptr;
 }
 
+// an untested draw of a float texture's bits into an 8888 target: a title puts its scene's depth back this way,
+// through a table from distance to depth. The channels it writes, 0 for any other draw
+inline uint32_t DepthBytesDrawn(const State& s, const ResolveShift& read) {
+    Edram sf = ColorSurface(s, 0);
+    bool tests = Bits(s.Reg(kRbDepthControl), 0, 2);
+    return read.half && !tests && sf.format == 0 && sf.samples == 1 ? Bits(s.Reg(kRbColorMask), 0, 4) : 0;
+}
+
+// the target whose bytes the depth target s names takes, null for none
+template <class Targets, class Hooks>
+typename Targets::mapped_type* DepthBytesFor(Targets& targets, const State& s, Hooks* hooks) {
+    Edram sf = DepthSurface(s);
+    uint64_t key = 0;
+    if (hooks && !hooks->TargetKey(sf, true, key)) return nullptr;
+    auto made = targets.find(TargetMapKey(sf.base, 0, sf.samples, false, TargetWidth(s), key));
+    return made != targets.end() && made->second.depth_bytes ? &made->second : nullptr;
+}
+
+constexpr uint32_t kPutDepthPasses = 9;  // depth, then each stencil bit
+
 // host pixel i holds title position i / scale, as the scaled geometry rasterizes, so tiles meet without a gap
 inline RECT HostRect(const Rect& r, float scale) {
     auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale)); };
@@ -213,6 +261,14 @@ void EachSpan(const xenos::TextureFetch& t, const std::vector<xenos::Level>& lev
 
 // checks a texture's bytes hold before its pages are watched for writes: well past a 15 fps video even at 2000 fps
 constexpr uint32_t kWatchAfter = 240;
+
+// the guest bytes it covers
+template <class Texture>
+uint64_t GuestBytes(const Texture& tex) {
+    uint64_t bytes = 0;
+    EachSpan(tex.guest, tex.guest_levels, [&](uint32_t, uint32_t size) { bytes += size; });
+    return bytes;
+}
 
 // a texture's guest pages: tex holds guest, guest_levels, watched, writes_seen, write_sum and stable
 template <class T>

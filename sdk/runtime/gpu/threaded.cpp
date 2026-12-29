@@ -30,6 +30,7 @@
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/memexport.h"
+#include "gpu/render_hooks.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -75,6 +76,7 @@ constexpr size_t kWakeBatch = 32;
 constexpr size_t kRunBatch = 32;  // commands the render thread takes per lock
 constexpr size_t kBatchDraws = 512;  // draws in a row it takes past that for a renderer recording them side by side
 constexpr uint32_t kSpins = 4096;  // pauses before a fence wait yields, about what a batch takes
+constexpr std::chrono::microseconds kBatchWait{200};  // the render thread stays awake this long for the next batch
 
 enum class Op { Draw, Clear, Resolve, Copy, Present, BeginQuery, EndQuery, Poll, Signal, Job, Hook };
 
@@ -275,8 +277,7 @@ void CopyDraw(const DrawArgs& a, size_t stream_count, bool whole, Command& c) {
     static thread_local std::vector<Span> spans;
     spans.clear();
     auto find = [&](const StreamFetch& sf) {
-        uint32_t stride = std::max(sf.fetch.stride, 4u);
-        auto same = [&](const Span& p) { return p.data == sf.data && p.stride == stride; };
+        auto same = [&](const Span& p) { return p.data == sf.data && p.stride == sf.fetch.stride; };
         return std::find_if(spans.begin(), spans.end(), same);
     };
     size_t total = index_bytes;
@@ -284,10 +285,13 @@ void CopyDraw(const DrawArgs& a, size_t stream_count, bool whole, Command& c) {
         uint32_t stride = std::max(sf.fetch.stride, 4u);
         if (find(sf) != spans.end()) continue;
         Span& span = spans.emplace_back();
-        uint64_t first = std::max<uint64_t>(uint64_t(std::max<int64_t>(low, 0)) * stride, sf.first);
-        uint64_t end = std::min<uint64_t>(uint64_t(std::max<int64_t>(high, 0)) * stride, sf.size);
+        int64_t from = low;
+        int64_t to = high;
+        ReachOf(sf, from, to);
+        uint64_t first = std::max<uint64_t>(uint64_t(std::max<int64_t>(from, 0)) * stride, sf.first);
+        uint64_t end = std::min<uint64_t>(uint64_t(std::max<int64_t>(to, 0)) * stride, sf.size);
         if (!sf.data || !any || end <= first) first = end = sf.first;
-        span = {sf.data, stride, uint32_t(first), uint32_t(end), total};
+        span = {sf.data, sf.fetch.stride, uint32_t(first), uint32_t(end), total};
         total += end - first;
     }
 
@@ -345,8 +349,11 @@ bool HoldDraw(const Command& c, bool whole) {
     bool held = !a.indices || hold(a.indices, uint64_t(a.count) * (a.index32 ? 4 : 2));
     for (const StreamFetch& sf : c.streams) {
         uint32_t stride = std::max(sf.fetch.stride, 4u);
-        uint64_t first = std::max<uint64_t>(uint64_t(std::max<int64_t>(low, 0)) * stride, sf.first);
-        uint64_t end = std::min<uint64_t>(uint64_t(std::max<int64_t>(high, 0)) * stride, sf.size);
+        int64_t from = low;
+        int64_t to = high;
+        ReachOf(sf, from, to);
+        uint64_t first = std::max<uint64_t>(uint64_t(std::max<int64_t>(from, 0)) * stride, sf.first);
+        uint64_t end = std::min<uint64_t>(uint64_t(std::max<int64_t>(to, 0)) * stride, sf.size);
         if (any && end > first) held = hold(sf.data + (first - sf.first), end - first) && held;
     }
     return held;
@@ -459,8 +466,15 @@ public:
         if (g_calls) g_calls.Add("resolve %u to %08X format %u clear %X", r.source, r.dst_base, r.dst_format, r.clear);
         std::unique_ptr<Command> c = New(Op::Resolve);
         recorded_banks_.Record(s, *c, kNoConstants, kNoFetches);
+        // titles end a pass with the same copy two or three times over; a game's hooks may count them
+        bool again = resolve_seq_ == recorded_ && c->changes.empty() && !r.clear && r == resolve_;
+        if (again && !s.tiled_width && !g_render_hooks) {
+            spare_.push_back(std::move(c));
+            return;
+        }
+        resolve_ = r;
         c->resolve = r;
-        Push(std::move(c));
+        resolve_seq_ = Push(std::move(c));
     }
     void HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) override {
         if (g_calls) g_calls.Add("hook command %u", id);
@@ -840,6 +854,7 @@ private:
         {
             std::lock_guard lock(queue_lock_);
             for (std::unique_ptr<Command>& c : pending_) queue_.push_back(std::move(c));
+            queued_.store(recorded_, std::memory_order_release);
         }
         pending_.clear();
         ready_.notify_one();
@@ -869,8 +884,7 @@ private:
                 app::t_frame_aspect = c.aspect;
                 inner_->Present(c.front);
                 if (c.capture) g_capture = false;  // a renderer without a capture leaves it
-                // a title that polls only its oldest query each frame would never catch up on polls alone
-                std::erase_if(unanswered_, [&](const EndedQuery& q) { return Answer(q); });
+                AnswerEnded();
                 break;
             case Op::BeginQuery: inner_->BeginQuery(c.query); break;
             case Op::EndQuery:
@@ -947,6 +961,21 @@ private:
         ran_.store(kept_last_, std::memory_order_release);
     }
 
+    // a title that polls only its oldest query each frame would never catch up on polls alone
+    void AnswerEnded() {
+        {
+            std::lock_guard lock(queue_lock_);
+            std::erase_if(unanswered_, [&](const EndedQuery& q) {
+                uint32_t slot = q.query % kQuerySlots;
+                return ended_[slot] != q.ended || answered_[slot] == q.ended;
+            });
+        }
+        // the GPU counts them in order, so the first it still counts ends the walk
+        auto counted = [&](const EndedQuery& q) { return Answer(q); };
+        auto pending = std::find_if_not(unanswered_.begin(), unanswered_.end(), counted);
+        unanswered_.erase(unanswered_.begin(), pending);
+    }
+
     // the renderer's result kept for the title, unless the query began again since. False while the GPU counts
     bool Answer(const EndedQuery& q) {
         uint32_t samples = 0;
@@ -970,6 +999,7 @@ private:
             {
                 std::unique_lock lock(queue_lock_);
                 Retire(batch);
+                if (queue_.empty()) AwaitBatch(lock);
                 ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
                 if (queue_.empty()) return;
                 gather = inner_->BatchesDraws();
@@ -991,6 +1021,15 @@ private:
             }
             DrawKept();
         }
+    }
+
+    // while the title draws the next batch comes within this wait, and it pays for every wake of a sleeping thread
+    void AwaitBatch(std::unique_lock<std::mutex>& lock) {
+        uint64_t last = queued_.load(std::memory_order_relaxed);
+        auto until = std::chrono::steady_clock::now() + kBatchWait;
+        lock.unlock();
+        while (queued_.load(std::memory_order_acquire) == last && std::chrono::steady_clock::now() < until) _mm_pause();
+        lock.lock();
     }
 
     // under queue_lock_; a present ends the batch, the title waits on it; with gather draws in a row run on past
@@ -1046,11 +1085,14 @@ private:
     std::condition_variable ready_;
     std::condition_variable presented_;
     std::deque<std::unique_ptr<Command>> queue_;
+    std::atomic<uint64_t> queued_{0};  // the last command queued
     std::vector<std::unique_ptr<Command>> free_;
     // recording's own, outside the lock: the caller records from one thread at a time
     std::vector<std::unique_ptr<Command>> spare_;
     std::vector<std::unique_ptr<Command>> pending_;  // recorded, not queued yet
     uint64_t recorded_ = 0;
+    ResolveArgs resolve_;  // the last one recorded, and its command
+    uint64_t resolve_seq_ = 0;
     std::unordered_set<uint32_t> exports_;  // where draws exported memory the title has not read yet
     uint64_t ended_[kQuerySlots] = {};  // the command that ends each query
     uint64_t answered_[kQuerySlots];    // the EndQuery each answer is for

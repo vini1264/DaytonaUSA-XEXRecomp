@@ -45,6 +45,7 @@ struct Shader;
 
 struct Rect {
     int32_t x1, y1, x2, y2;
+    bool operator==(const Rect&) const = default;
 };
 
 // a draw's state but its registers, which travel apart as the blocks that changed
@@ -100,6 +101,14 @@ struct StreamFetch {
     VertexFetchConstant fetch;  // address: the element's offset in a vertex
 };
 
+// a stream without a stride gives every vertex its first element, whatever vertices, low up to high, the draw reads
+inline void ReachOf(const StreamFetch& sf, int64_t& low, int64_t& high) {
+    constexpr int64_t kElementDwords = 64;  // past any element's offset and size; such a stream counts 4 bytes a vertex
+    if (sf.fetch.stride) return;
+    low = 0;
+    high = kElementDwords;
+}
+
 struct DrawArgs {
     uint32_t prim = kPrimTriangleList;
     uint32_t count = 0;        // vertices or indices
@@ -140,6 +149,7 @@ struct ResolveArgs {
     float clear_color[4] = {};
     float clear_z = 1;
     uint32_t clear_stencil = 0;
+    bool operator==(const ResolveArgs&) const = default;
 };
 
 // a texture's level 0 copied into another's, as D3DX's surface copy does; an empty rect is the whole texture

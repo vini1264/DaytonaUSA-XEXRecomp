@@ -45,9 +45,9 @@ namespace {
 constexpr uint32_t kRate = audio::kOutputRate;
 constexpr uint32_t kPassFrames = sound::kFrame;
 constexpr uint32_t kMasterChannels = audio::kChannels;  // front left, front right, centre, LFE, back left, back right
-constexpr uint32_t kMasterChannelMask = 0x3F;
 XDK_VALUE kRampsByFour = XDK_XAudio2_RampsByFour;
 XDK_VALUE kEarly = XDK_XAudio2_Early;
+XDK_VALUE kLate = XDK_XAudio2_Late;
 XDK_VALUE kStateNoFlags = XDK_XAudio2_StateNoFlags;
 constexpr uint32_t kRampFrames = 48;  // at 48 kHz, a level reaches a new value over a pass's first frames
 constexpr uint32_t kMaxChannels = 64;  // XAUDIO2_MAX_AUDIO_CHANNELS
@@ -237,6 +237,7 @@ struct Filter {
     uint32_t type = kLowPass;
     float frequency = 1.0f;
     float one_over_q = 1.0f;
+    bool set = false;  // the title gave it
 };
 
 // a state variable filter's memory, a low and a band value per channel
@@ -344,6 +345,7 @@ struct Deferred {
     uint32_t opset;
     uint32_t voice;
     std::function<void(Voice&)> apply;
+    bool runs = false;  // a Start or Stop
 };
 
 // SetEffectParameters with an operation set: the parameters copied, set from CommitChanges outside g_lock
@@ -465,11 +467,14 @@ void Apply(Voice& v, uint32_t opset, std::function<void(Voice&)> f) {
     else v.engine->deferred.push_back({opset, v.object, std::move(f)});
 }
 
-// a WAVEFORMATEXTENSIBLE of 32 bit float, the speakers in the console's order
-void WriteFloatFormat(uint32_t f, uint32_t channels, uint32_t rate) {
+// Windows' speaker masks for 1 to 8 channels
+constexpr uint32_t kSpeakerMasks[] = {0, 0x4, 0x3, 0xB, 0x33, 0x3B, 0x3F, 0x70F, 0x63F};
+
+// a WAVEFORMATEXTENSIBLE of 32 bit float
+void WriteFloatFormat(uint32_t f, uint32_t channels, uint32_t rate, bool speakers = true) {
     constexpr uint32_t kBits = 32;
     uint32_t block_align = channels * kBits / 8;
-    uint32_t mask = channels == kMasterChannels ? kMasterChannelMask : 0;
+    uint32_t mask = speakers && channels < std::size(kSpeakerMasks) ? kSpeakerMasks[channels] : 0;
     W16(f + kFormatTag, kTagExtensible);
     W16(f + kFormatChannels, uint16_t(channels));
     W32(f + kFormatRate, rate);
@@ -560,7 +565,7 @@ uint32_t LockEffect(PPCContext& ctx, Effect& fx, uint32_t rate) {
     uint32_t in_format = out + kLockBytes;
     uint32_t out_format = in_format + kFormatBytes;
     WriteFloatFormat(in_format, fx.in_channels, rate);
-    WriteFloatFormat(out_format, fx.out_channels, rate);
+    WriteFloatFormat(out_format, fx.out_channels, rate, fx.in_place);  // no mask for a buffer of its own
     W32(in + kLockFormat, in_format);
     W32(in + kLockMaxFrames, FramesAt(rate));
     W32(out + kLockFormat, out_format);
@@ -667,7 +672,8 @@ void RunChain(PPCContext& ctx, Pending& p) {
         for (uint32_t k = 0; k < p.frames * fx.in_channels; k++) PF(in_samples + k * 4, p.buf[k]);
         W32(in + kProcessFlags, p.silent ? kBufferSilent : kBufferValid);
         W32(in + kProcessFrames, p.frames);
-        W32(out + kProcessFlags, p.silent ? kBufferSilent : kBufferValid);
+        // a buffer of its own is silent until the effect says otherwise
+        W32(out + kProcessFlags, p.silent || !fx.in_place ? kBufferSilent : kBufferValid);
         W32(out + kProcessFrames, p.frames);
         bool on = i < p.enabled.size() ? bool(p.enabled[i]) : true;
         CallMethod(ctx, fx.xapo, kProcessSlot, {1, in, 1, out, on});
@@ -956,6 +962,9 @@ uint64_t SetEffectChain(PPCContext& ctx, const Args& a) {
     uint64_t hr = WithVoice(voice, [&](Voice& v) {
         SetChain(v, c, chain);
         MixSends(v);
+        // since 20764 the levels jump to the new chain's, no ramp
+        if (kRampsByFour)
+            for (Send& s : v.sends) s.levels.clear();
         return kOk;
     });
     if (c) {
@@ -1015,7 +1024,9 @@ uint64_t GetEffectParameters(PPCContext& ctx, const Args& a) {
     return CallParameters(ctx, xapo, kGetParametersSlot, a[2], a[3]);
 }
 
-Filter ReadFilter(uint32_t p) { return {R32(p + kFilterType), GF(p + kFilterFrequency), GF(p + kFilterOneOverQ)}; }
+Filter ReadFilter(uint32_t p) {
+    return {R32(p + kFilterType), GF(p + kFilterFrequency), GF(p + kFilterOneOverQ), true};
+}
 
 void WriteFilter(uint32_t out, const Filter& f) {
     W32(out + kFilterType, f.type);
@@ -1172,11 +1183,20 @@ PPCFunc* const kVoiceSlots[] = {
 
 // Source voices (IXAudio2SourceVoice)
 
+// only a voice's first Start or Stop in an operation set counts, except in the early library
+void ApplyRun(Voice& v, uint32_t opset, std::function<void(Voice&)> f) {
+    std::vector<Deferred>& waiting = v.engine->deferred;
+    for (const Deferred& d : waiting)
+        if (!kEarly && d.runs && d.opset == opset && d.voice == v.object) return;
+    Apply(v, opset, std::move(f));
+    if (opset != kCommitNow) waiting.back().runs = true;
+}
+
 // (voice, no flags, opset)
 uint64_t Start(PPCContext&, const Args& a) {
     uint32_t opset = a[2];
     return WithSource(a[0], [&](Voice& v) {
-        Apply(v, opset, [](Voice& w) {
+        ApplyRun(v, opset, [](Voice& w) {
             w.started = true;
             w.tails = false;
         });
@@ -1189,7 +1209,7 @@ uint64_t Stop(PPCContext&, const Args& a) {
     bool tails = a[1] & kPlayTails;
     uint32_t opset = a[2];
     return WithSource(a[0], [&](Voice& v) {
-        Apply(v, opset, [=](Voice& w) {
+        ApplyRun(v, opset, [=](Voice& w) {
             w.tails = tails && (w.started || w.tails);
             w.started = false;
         });
@@ -1358,12 +1378,13 @@ uint64_t GetFrequencyRatio(PPCContext&, const Args& a) {
     });
 }
 
-// (voice, rate): a coded voice only with nothing queued
+// (voice, rate): also with buffers queued
 uint64_t SetSourceSampleRate(PPCContext&, const Args& a) {
     uint32_t rate = a[1];
     return WithSource(a[0], [&](Voice& v) {
-        if (!rate || (Coded(v) && !v.buffers.empty())) return kInvalidCall;
-        v.rate = rate;
+        if (!rate) return kInvalidCall;
+        if (std::exchange(v.rate, rate) == rate) return kOk;
+        v.line = {};
         if (v.xma) v.xma = std::make_unique<audio::XmaDecoder>(rate, v.channels);
         v.wma_format.rate = rate;
         if (v.wma) v.wma = std::make_unique<audio::WmaDecoder>(v.wma_format);
@@ -1712,6 +1733,12 @@ PPCFunc* const kEngineSlots[] = {
 void RunFilter(const Filter& f, FilterState& st, float* buf, uint32_t channels, uint32_t frames) {
     st.low.resize(channels, 0.0f);
     st.band.resize(channels, 0.0f);
+    // the late library starts filtering when the title first sets one, from the last frame heard
+    if (kLate && !f.set) {
+        for (uint32_t c = 0; c < channels; c++) st.low[c] = buf[size_t(frames - 1) * channels + c];
+        std::fill(st.band.begin(), st.band.end(), 0.0f);
+        return;
+    }
     // a high pass at the top frequency lets nothing through, and starts afresh after it
     if (f.type == kHighPass && f.frequency >= 1) {
         st = {};
@@ -2187,6 +2214,7 @@ void EndFlushed(Pass& pass, Voice& v) {
         }
         v.buffers.erase(b);
         if (first) BeginQueue(v);
+        if (kLate && first && !v.xma) v.line = {};  // else the next sound starts with a click
         v.fresh |= first;
         size_t queued = v.buffers.size();
         Tell(pass, v, kOnBufferEnd, context);

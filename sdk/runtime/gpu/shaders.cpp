@@ -1,4 +1,6 @@
 #include "gpu/shaders.h"
+#include "app/app.h"
+#include "gpu/xenos_format.h"
 
 #include <algorithm>
 #include <bitset>
@@ -339,7 +341,9 @@ const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, 
     float2 at = floor(g_pixel) - q;
     float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
     float2 back = dx * sub.x + dy * sub.y;
-    float2 title = floor((uv - back) * size / s + 1.0 / 1024);
+    // a pass moved onto its pixels' edge took its uv along
+    float2 slid = dx * g_slide.x + dy * g_slide.y;
+    float2 title = floor((uv - back + slid) * size / s + 1.0 / 1024);
     return (title * s + 0.5 + q) / size + back;
 }
 )";
@@ -367,6 +371,13 @@ const char* kFloat10Bits = R"(float4 Float10Bits(float4 c) {
     float3 v = clamp(c.rgb, 0, 31.875);
     float3 bits = select(v < 0.25, round(v * 512), float3((asuint(v) + 0x8000) >> 16) - 15872);
     return float4(bits / 1023, round(saturate(c.a) * 3) / 3);
+}
+)";
+const char* kHalfBits = "float4 HalfBits(float4 c) { return f32tof16(c); }\n";
+// texel x of a 1D texture held as rows (xenos::kLongRow), at its centre
+const char* kLongRowHlsl = R"(float2 LongRow(float x, float2 size) {
+    float i = clamp(floor(x), 0, size.x * size.y - 1);
+    return (float2(fmod(i, size.x), floor(i / size.x)) + 0.5) / size;
 }
 )";
 // an upscaled resolve read smaller: a tap blends the console texels around it, so it averages a 3 title texel box
@@ -641,6 +652,7 @@ private:
     bool Spirv() const { return target_ == ShaderTarget::Spirv; }
     bool Barycentric() const { return Pixel() && opt_.barycentrics && target_ != ShaderTarget::Dxbc; }
     uint32_t Inputs() const { return opt_.trim ? (opt_.trim & kTrimInputs) - 1u : kInterpolators; }
+    bool Slides() const { return app::kGame.half_pixel_offset && Inputs(); }
     bool Sprite() const { return !opt_.trim || (opt_.trim & kTrimSprite); }
     // a texture or sampler register of the stage: SPIR-V puts each stage's in a set of its own
     std::string Slot(char kind, uint32_t i) const {
@@ -704,6 +716,8 @@ private:
     void PositionConstants();
     void PixelInputs();
     bool FollowsTexels() const;
+    // a fetch may read 16 bit floats as their bits
+    bool ReadsBits() const { return Pixel() && std::ranges::any_of(opt_.half, [](bool half) { return half; }); }
 
     ShaderStage stage_;
     const uint32_t* code_;
@@ -723,6 +737,7 @@ private:
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
     bool exports_memory_ = false;
     bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
+    bool line_fetches_ = false;     // 1D fetches
     bool gradients_ = false;        // pixel: a getGradients
     uint32_t full_stride_ = 0;      // vertex: the last full fetch's stride, which mini fetches share
     bool full_rounded_ = false;     // and its index rounding
@@ -1269,7 +1284,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         // a resolve holds s host texels per title texel: coordinates and offsets in title texels, and its texel i
         // read (s - 1) / 2 back, where the console's texel i would be
         bool planar = (dim == kDim2D && !deep) || (dim == kDim3D && opt_.flat[t & 31]);
-        bool title_texels = Pixel() && planar && t < 32;
+        bool title_texels = Pixel() && planar && t < 32 && !opt_.plain[t];
         std::string at = cube ? "CubeDir(tc)" : "uv";
         std::string smp = Sampler(t);
         std::string fetch;
@@ -1311,7 +1326,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         std::string wide_fetch = F("[branch] if (g_wide_ps >> %u & 1) ", t) +
                                  F("ft = WideTap(t%u, %s, uv, size, g_blur_ps >> %u & 1);", t, smp.c_str(), t);
         std::string point = F("PointTexel(uv, size, 2 * h + 1, q, g_depth_ps >> %u & 1)", t);
-        std::string float10 = F("if (g_float10_ps >> %u & 1) ft = Float10Bits(ft);", t);
+        const char* bits = opt_.half[t & 31] ? "HalfBits" : "Float10Bits";
+        std::string float10 = F("if (g_float10_ps >> %u & 1) ft = %s(ft);", t, bits);
         if (skips) {
             Line("float4 ft;");
             Open(F("[branch] if (g_resolved_ps >> %u & 1)", t));
@@ -1342,10 +1358,17 @@ void Translator::EmitTextureFetch(const Fetch& f) {
                     Line(F("uv = (g_point_ps >> %u & 1) ? %s : uv - (h - q) / size;", t, point.c_str()));
                 }
             } else {
-                if (f.Unnormalized() && !cube) Line("uv /= size;");
+                // a pixel fetch rounds as a resolve's, which a divide does not
+                if (f.Unnormalized() && !cube) Line(Pixel() && planar ? "uv *= 1 / size;" : "uv /= size;");
                 if (!cube && (ox || oy || oz)) {
                     Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
                                 : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
+                }
+                if (dim == kDim1D && op == kTextureFetch) {
+                    const char* texel = f.Unnormalized() ? "tc.x" : "tc.x * size.x * size.y";
+                    Line(F("if (size.x == %u && size.y > 1) ", xenos::kLongRow) +
+                         F("uv = LongRow(%s + %g, size);", texel, ox * 0.5));
+                    line_fetches_ = true;
                 }
             }
             if (wide) {
@@ -1641,8 +1664,11 @@ void CommitAlu() {
         if (coords_kept_ >> i & 1) s += F("static float3 g_tc%u;\n", i);
     }
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
+    if (resolve_fetches_) s += "static float2 g_slide;  // host pixels\n";
     if (hooked_) s += Hooks().Helpers();
     if (resolve_fetches_) s += std::string(kTitleSpan) + kFloat10Bits + kPointTexel + kWideTap;
+    if (ReadsBits()) s += kHalfBits;
+    if (line_fetches_) s += kLongRowHlsl;
     for (uint8_t g : opt_.gamma) {
         if (!g) continue;
         s += kLinear;
@@ -1714,6 +1740,7 @@ struct VOut {
     if (inputs) s += F("    float4 o[%u] : TEXCOORD0;\n", inputs);
     if (Sprite()) s += "    float2 sprite : TEXCOORD16;\n";
     if (motion) s += "    float4 cur : TEXCOORD17;\n    float4 prev : TEXCOORD18;\n";
+    if (Slides()) s += "    float2 slide : TEXCOORD19;\n";
     if (clips) s += "    float4 clip0 : SV_ClipDistance0;\n    float2 clip1 : SV_ClipDistance1;\n";
     s += R"(};
 
@@ -1742,6 +1769,7 @@ VOut main(uint id : SV_VertexID) {
              "dot(pos, g_clip[3]));\n    v.clip1 = float2(dot(pos, g_clip[4]), dot(pos, g_clip[5]));\n";
     }
     if (motion) s += "    float4 title = pos;\n";
+    if (Slides()) s += "    v.slide = 0;\n";
     s += R"(    pos.xyz = pos.xyz * g_ndc_scale.xyz + g_ndc_offset.xyz * pos.w;
     // the console fills whole pixels from an edge through their centres: a screen vertex there moves half a title
     // pixel up and left, onto their edge
@@ -1757,8 +1785,8 @@ VOut main(uint id : SV_VertexID) {
         to = lerp(to, min(to, first), step(abs(to - first), 0.5));
         to = lerp(to, max(to, last_host), step(abs(to - last), 0.5));
         pos.xy += (to - at) * float2(1, -1) * g_point_ndc;
-    }
-)" + std::string(Sprite() ? "    v.sprite = 0;\n" : "") + R"(    if (g_points) {
+)" + std::string(Slides() ? "        v.slide = to - at;\n" : "") + "    }\n" +
+         std::string(Sprite() ? "    v.sprite = 0;\n" : "") + R"(    if (g_points) {
         float2 size = )" + std::string(info_.writes_point_size ? "clamp(o_pts.x, g_point_limit.x, g_point_limit.y)"
                                                              : "g_point_size") + R"(;
         pos.xy += kCorners[corner] * size * 0.5 * g_point_ndc * pos.w;
@@ -1787,6 +1815,7 @@ std::string Translator::Entry() const {
     }
     if (Sprite()) s += "    float2 sprite : TEXCOORD16;\n";
     if (opt_.motion) s += "    float4 cur : TEXCOORD17;\n    float4 prev : TEXCOORD18;\n";
+    if (Slides()) s += "    float2 slide : TEXCOORD19;\n";
     s += R"(    bool front : SV_IsFrontFace;
 };
 
@@ -1821,24 +1850,23 @@ POut main(PIn i) {
         // a memory export's index comes from whole title pixels
         if (!info_.memexport) {
             s += "    if (g_vpos_scale < 1) vpos = max((floor(i.pos.xy) + 0.5) * g_vpos_scale - 0.5, 0);\n";
+            // a title laying out a tile's bytes splits it at a whole pixel, where the first host pixel has to land
+            if (ReadsBits()) {
+                s += "    if (g_vpos_scale < 1 && g_resolve_centred == 0) vpos = floor(i.pos.xy) * g_vpos_scale;\n";
+            }
         }
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, i.sprite);\n", opt_.vpos_reg & 63);
     }
     if (hooked_ || resolve_fetches_) s += "    g_pixel = i.pos.xy;\n";
+    if (resolve_fetches_) s += Slides() ? "    g_slide = i.slide / g_vpos_scale;\n" : "    g_slide = 0;\n";
     s += "    Run();\n";
     s += Hooks().Output();
     if (opt_.alpha_test) {
+        // the function's bits are less, equal, greater, and a NaN passes not equal and always. A switch here crashes
+        // AMD's Linux driver once vkd3d-proton has converted it
         s += R"(    float a = oC[0].a;
-    bool shown = true;
-    switch (g_alpha_func) {
-        case 0: shown = false; break;
-        case 1: shown = a < g_alpha_ref; break;
-        case 2: shown = a == g_alpha_ref; break;
-        case 3: shown = a <= g_alpha_ref; break;
-        case 4: shown = a > g_alpha_ref; break;
-        case 5: shown = a != g_alpha_ref; break;
-        case 6: shown = a >= g_alpha_ref; break;
-    }
+    uint order = (a < g_alpha_ref ? 1 : 0) | (a == g_alpha_ref ? 2 : 0) | (a > g_alpha_ref ? 4 : 0);
+    bool shown = order != 0 ? (g_alpha_func & order) != 0 : (g_alpha_func & 5) == 5;
     if (!shown) discard;
 )";
     }

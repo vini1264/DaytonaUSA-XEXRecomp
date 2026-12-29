@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,9 +32,11 @@
 #include "audio/xaudio2.h"
 #include "core/input.h"
 #include "gpu/backend.h"
+#include "kernel/kernel.h"
 #include "xam/achievements.h"
 #include "xam/system_ui.h"
 #include "xam/voice.h"
+#include "xam/xam.h"
 
 namespace app::panel {
 
@@ -90,6 +93,7 @@ enum class RowId {
     Aniso,
     PauseOnFocusLoss,
     AchievementNotification,
+    GameVersion,
     Language,
     AudioOutput,
     Microphone,
@@ -126,6 +130,7 @@ constexpr Row kRows[] = {
     {RowId::Heading, "GENERAL"},
     {RowId::PauseOnFocusLoss, "PAUSE ON FOCUS LOSS"},
     {RowId::AchievementNotification, "ACHIEVEMENT NOTIFICATION"},
+    {RowId::GameVersion, "GAME VERSION"},
     {RowId::Language, "LANGUAGE"},
     {RowId::AudioOutput, "AUDIO OUTPUT"},
     {RowId::Microphone, "MICROPHONE"},
@@ -272,6 +277,7 @@ bool* ToggleFlag(Settings& s, RowId id) {
         case RowId::FpsCounter: return &s.fps_counter;
         case RowId::PauseOnFocusLoss: return &s.pause_on_focus_loss;
         case RowId::AchievementNotification: return &s.achievement_notification;
+        case RowId::GameVersion: return &s.trial_version;
         case RowId::PushToTalk: return &s.push_to_talk;
         case RowId::TextureReplacement: return &s.custom_textures;
         case RowId::TextureDumping: return &s.dump_textures;
@@ -418,6 +424,12 @@ std::string LanguageText(uint32_t language) {
     return ResolveLanguage(language) == BootLanguage() ? name : name + " (RESTART)";
 }
 
+// the same goes for its licence
+std::string VersionText(bool trial) {
+    std::string name = trial ? "TRIAL" : "FULL";
+    return trial == xam::InTrial() ? name : name + " (RESTART)";
+}
+
 std::string PlayerText(const Port& p) {
     bool keyboard = kGame.keyboard && p.keyboard;
     if (p.pad < 0) return keyboard ? "KEYBOARD" : "NOT CONNECTED";
@@ -428,6 +440,7 @@ std::string PlayerText(const Port& p) {
 
 std::string Text(RowId id, Settings& s) {
     if (id == RowId::HdrOutput && !gpu::HdrOn()) return "NOT SUPPORTED";
+    if (id == RowId::GameVersion) return VersionText(s.trial_version);
     if (bool* flag = ToggleFlag(s, id)) return *flag ? "ON" : "OFF";
     switch (id) {
         case RowId::RenderResolution: return RenderText(s);
@@ -513,10 +526,16 @@ bool Greyed(RowId id) {
     return id == RowId::DumpFormat && !Get().dump_textures;
 }
 
-// left out where the game colours the frame itself, has a fixed frame rate, one language or no voice chat
+bool Replaced(std::string_view label) {
+    return std::any_of(g_game_rows.begin(), g_game_rows.end(),
+                       [&](const Rows& rows) { return rows.instead && label == rows.after; });
+}
+
+// left out where the game colours the frame itself, has a fixed frame rate, no trial, one language or no voice chat
 bool Hidden(RowId id) {
     if (id == RowId::ColourBlind) return kGame.frame_colour != nullptr;
     if (id == RowId::MaxFps) return kGame.title_frame_rate.value_or(false);
+    if (id == RowId::GameVersion) return !xam::TrialChoice();
     if (id == RowId::Language) return Languages().size() < 2;
     return (id == RowId::Microphone || id == RowId::PushToTalk) && !kGame.talk_key;
 }
@@ -770,9 +789,9 @@ void DrawRow(const Row& r) {
 
 void DrawRows() {
     for (const Row& r : kRows) {
-        if (!Hidden(r.id)) DrawRow(r);
+        if (!Hidden(r.id) && !Replaced(r.label)) DrawRow(r);
         for (const Rows& rows : g_game_rows) {
-            if (std::string_view(rows.after) == r.label) rows.draw();
+            if (rows.draw && std::string_view(rows.after) == r.label) rows.draw();
         }
     }
 }
@@ -780,6 +799,7 @@ void DrawRows() {
 // Pages, the settings first and then the game's tabs
 
 int g_page = 0;
+bool g_page_set = false;  // by OpenPage, the tab bar goes there on its next frame
 std::atomic<bool> g_focus_first{true};  // the page's first row takes the focus
 
 int PageCount() { return int(g_tabs.size()) + 1; }
@@ -797,6 +817,7 @@ void DrawTabs() {
         g_page = Wrap(g_page, step, count);
         g_focus_first = true;
     }
+    bool set = std::exchange(g_page_set, false) || step;
     ImGui::PushStyleColor(ImGuiCol_Tab, g_colors.tab);
     ImGui::PushStyleColor(ImGuiCol_TabHovered, g_colors.tab_hovered);
     ImGui::PushStyleColor(ImGuiCol_TabSelected, g_colors.selected);
@@ -810,10 +831,10 @@ void DrawTabs() {
             ImGui::SetNextItemWidth(w);
             const ImVec4& open = g_colors.selected_text.w > 0 ? g_colors.selected_text : g_colors.heading;
             ImGui::PushStyleColor(ImGuiCol_Text, i == g_page ? open : g_colors.text);
-            ImGuiTabItemFlags select = step && i == g_page ? ImGuiTabItemFlags_SetSelected : 0;
+            ImGuiTabItemFlags select = set && i == g_page ? ImGuiTabItemFlags_SetSelected : 0;
             std::string title = Translate(PageTitle(i));
             if (ImGui::BeginTabItem(title.c_str(), nullptr, select)) {
-                if (!step) g_page = i;
+                if (!set) g_page = i;
                 ImGui::EndTabItem();
             }
             ImGui::PopStyleColor();
@@ -1586,12 +1607,38 @@ void DrawMessage() {
 
 constexpr float kPopupSeconds = 7.0f;
 constexpr float kPopupFade = 0.5f;
-std::deque<uint16_t> g_unlocked;  // ids waiting for the popup
+constexpr const char* kCarried = "XEX_RECOMP_POPUP";  // environment: the shown popup's age, then the ids
+float g_carried_age = 0;
+
+// what the process before a relaunch had left to show
+std::deque<uint16_t> Carried() {
+    std::deque<uint16_t> ids;
+    const char* text = std::getenv(kCarried);
+    std::istringstream in(text ? text : "");
+    in >> g_carried_age;
+    for (uint16_t id; in >> id;) ids.push_back(id);
+    return ids;
+}
+
+std::deque<uint16_t> g_unlocked = Carried();  // ids waiting for the popup
 xam::Achievement g_popup;
 float g_popup_age = kPopupSeconds;
 
+void CarryPopup() {
+    std::lock_guard lock(UiLock());
+    for (uint16_t id : xam::TakeUnlocked()) g_unlocked.push_back(id);
+    bool shown = g_popup_age < kPopupSeconds;
+    if (shown) g_unlocked.push_front(g_popup.id);
+    std::string text = std::to_string(shown ? g_popup_age : 0.0f);
+    for (uint16_t id : g_unlocked) text += " " + std::to_string(id);
+    _putenv_s(kCarried, g_unlocked.empty() ? "" : text.c_str());
+}
+
+const bool g_carries = (g_carry_popup = CarryPopup, true);
+
 // false when there is none to show
 bool StepPopup() {
+    if (kernel::g_relaunching) return g_popup_age < kPopupSeconds;  // held, the new process goes on with it
     for (uint16_t id : xam::TakeUnlocked()) g_unlocked.push_back(id);
     if (!Get().achievement_notification) {
         g_unlocked.clear();  // not shown later once it is on again
@@ -1605,7 +1652,7 @@ bool StepPopup() {
         if (a.id == g_unlocked.front()) g_popup = a;
     }
     g_unlocked.pop_front();
-    g_popup_age = 0;
+    g_popup_age = std::exchange(g_carried_age, 0.0f);
     return true;
 }
 
@@ -1838,6 +1885,15 @@ void Toggle() {
     if (closed == Screen::Text) xam::AnswerText(g_ask, g_done ? &g_typed : nullptr);
 }
 
+void OpenPage(int page) {
+    std::lock_guard lock(UiLock());
+    if (IsOpen() && g_screen != Screen::Settings) return;
+    if (!IsOpen()) Toggle();
+    g_page = std::clamp(page, 0, PageCount() - 1);
+    g_page_set = true;
+    g_focus_first = true;
+}
+
 bool ShowAchievements() { return Open(Screen::Achievements); }
 
 bool ShowSignIn() {
@@ -1874,9 +1930,9 @@ void Draw(double fps) {
     ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.5f);
     UpdateCursor();
     if (IsOpen()) UpdateFocus();
-    if (Get().fps_counter) DrawFpsCounter(fps);
+    if (Get().fps_counter && !Replaced("FPS COUNTER")) DrawFpsCounter(fps);
     if (IsOpen()) DrawPanel();
-    if (StepPopup()) DrawPopup();
+    if (!Replaced("ACHIEVEMENT NOTIFICATION") && StepPopup()) DrawPopup();
 }
 
 // F10 is a system key, so Windows' menu key handling is kept away from it

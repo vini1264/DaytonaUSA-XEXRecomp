@@ -7,6 +7,8 @@ Device_FetchConstants = 0x480
 Device_VsConstants = 0x780
 Device_BoolConstants = 0x2780
 Device_LoopConstants = 0x27A0
+# SetClipPlane 8219DB08 keeps plane i, clip space, at +i * 16 before the register shadow
+Device_ClipPlanes = 0x2820
 # the register shadow, a bank per 0x80 registers from 0x2000 (draw flush 821AC578, Resolve 821AD420)
 Device_Reg2000 = 0x2880
 Device_Reg2080 = 0x28C0
@@ -33,6 +35,9 @@ Device_PixelShader = 0x330C
 Device_VertexShader = 0x3310
 # BeginVertices 821ABC58 leaves its draw packet's end here, DrawVerticesUP 821AC118 moves the ring write to it
 Device_VerticesEnd = 0x3614
+# the asynchronous resource locks (made 836B04E0, unlocked 836B00E8, both a second title's): the last one's number, a
+# bit above for each held
+Device_ResourceLocks = 0x5F60
 # the command ring: write pointer, segment end, limit, base, segment size, segment start
 Device_RingWrite = 0x30
 Device_RingSegmentEnd = 0x34
@@ -104,3 +109,5 @@ XAudio2_VoiceDetailsChannels = 0x8
 XAudio2_VoiceDetailsRate = 0xC
 # a level's ramp is whole fours of frames, and a mono voice's into a stereo one plays 6 7 8 9 of it as 8 9 8 9, and so on
 XAudio2_RampsByFour = 1
+# a flushed PCM sound leaves nothing in the rate conversion, and a filter starts when the title first sets it
+XAudio2_Late = 1
