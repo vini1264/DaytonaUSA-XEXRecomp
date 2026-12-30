@@ -67,6 +67,10 @@ Device_TileRectsAligned = 0x3370
 Device_TileRectsAlignedStride = 8
 Device_TilingTargets = 0x3264
 Device_TilingExtent = 0x342C
+# command buffers: the one a device records (Begin 82248DB0 and End 82249308 of 58410A06), and the state it takes from
+# the device that runs it (RunCommandBuffer 822496E0), five words laid out as the dirty words
+Device_CommandBuffer = 0x359C
+CommandBuffer_Inherit = 0x18
 Texture_FetchConstant = 0x1C
 # a 48 byte surface (GetSurfaceLevel 8250F690): its texture, then its level in the top 4 bits of the next word
 Surface_Texture = 0x18

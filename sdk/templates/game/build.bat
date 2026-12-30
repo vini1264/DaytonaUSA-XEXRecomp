@@ -21,7 +21,9 @@ if not exist assets\%GAME_XEX% call :package || goto :nogame
 
 rem toolchain
 echo [1/3] Toolchain
-for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+rem prefers an instance that already has clang (VS 2022 and 2026 side by side), else the latest with the C++ tools
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath`) do set "VSDIR=%%i"
+if not defined VSDIR for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
 if not defined VSDIR (
     echo       Visual Studio with the C++ workload was not found.
     echo       Install Visual Studio Community and tick "Desktop development with C++".
@@ -59,6 +61,8 @@ echo       first build recompiles %GAME_XEX%, expect 30 to 90 minutes ...
 cmake --build out\build\release || goto :fail
 rem the configure step wrote the exe's name from config\game.toml
 set /p GAME_EXE=<out\build\release\game_exe.txt
+rem the game's shaders and pipeline keys, only where newer than what the game has added
+if exist share\* xcopy /d /y /q /i share\* "%OUT%\share\" >nul || goto :fail
 
 echo.
 echo   %GAME_EXE% built.

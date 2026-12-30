@@ -37,6 +37,8 @@ void ForEachShader(const std::function<void(Shader&, const std::string& hlsl)>& 
 void FillFetchLayouts(const DrawArgs& a, const ShaderInfo& vs, FetchLayouts& out);
 // the exponent adjust, biased components and first mip of each texture's fetch constant
 void FetchAdjust(const State& s, ShaderOptions& vs_opt, ShaderOptions& ps_opt);
+// ShaderOptions::trim of a pixel shader, null for none
+uint8_t TrimOf(const ShaderInfo* ps, int vpos);
 // the draw's shaders pass on only what its pixel shader reads
 void TrimPair(const State& s, ShaderOptions& vs_opt, ShaderOptions& ps_opt);
 

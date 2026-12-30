@@ -119,7 +119,7 @@ std::string Sha1(const std::vector<uint8_t>& data);  // lower case hex
 // loaded; false after telling the player why the game cannot start, or when they chose not to start it yet
 bool PrepareGameCode(const GameFiles& game);
 // every renderer's shaders that share\ has a recipe for but not the code, built before the game starts (game_code.cpp)
-void PrepareShaders();
+void PrepareShaders(const GameFiles& game);
 // a launch question in the first start window's look: the heading over a button per choice, a controller's A, X and
 // Y on the first three; the index picked, -1 when the player closed it
 int Choose(const wchar_t* heading, const std::vector<std::wstring>& choices);
@@ -233,6 +233,9 @@ struct GameInfo {
     std::vector<uint8_t> (*font)();  // at boot: a .ttf from the game's files for the F10 panel, empty for none
     PictureFont (*picture_font)();   // at boot: in place of font where the game has it as a picture, no letters for none
     WindowColours compiler_colours{};
+    // game files holding its pixel shaders compiled for the console, plain or gzipped: built ahead (game_code.cpp)
+    std::vector<const char*> shader_files;
+    bool shaders_in_xex;  // the xex holds some too
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
     float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's
     float (*widest_aspect)();  // any thread: the widest frame_aspect gives now, the render resolution is for it
@@ -240,6 +243,7 @@ struct GameInfo {
     bool (*frame_colour)(float m[9]);
     // the title draws half a pixel up and left, as Direct3D 9 on a PC wants, so its screen passes end on pixel edges
     bool half_pixel_offset;
+    bool small_target_heaps;  // D3D12: heaps the size of a render target, where 64 MB ones stay part empty
     // true: locked to the rate the title asks Direct3D for, with no MAX FRAME RATE setting. false: never locked. Unset:
     // locked, the setting dimmed, until its own clock is seen to follow shorter frames (app/frame_rate.cpp)
     std::optional<bool> title_frame_rate;

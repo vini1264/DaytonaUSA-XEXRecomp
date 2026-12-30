@@ -816,9 +816,9 @@ void DropCorners() {
     return uint32_t(level + 0.5f) + 1;
 }
 
-// the float constants a shader's compiler fixed, which the library has the GPU load from the shader's data as the
-// draw binds it: written over the device's constants, as the GPU's are
-void LoadLiterals(uint32_t dev, uint32_t shader, uint32_t block_at, uint32_t base_at) {
+// each literal run of a shader: first constant, dwords, data offset
+template <typename Fn>
+void ForLiterals(uint32_t shader, uint32_t block_at, Fn&& fn) {
     constexpr uint32_t kListAt = 0x14;  // block: offset of the list
     constexpr uint32_t kEntryBytes = 8;
     constexpr uint32_t kConstDwords = 512 * 4;
@@ -829,14 +829,21 @@ void LoadLiterals(uint32_t dev, uint32_t shader, uint32_t block_at, uint32_t bas
     uint32_t list = block + offset;
     uint32_t entries = list + XDK_LiteralList_Entries;
     uint32_t end = entries + R32(list + XDK_LiteralList_Bytes);
-    uint32_t base = R32(shader + base_at);
-    // first constant, dwords, data offset; no dwords ends the list
+    // no dwords ends the list
     for (uint32_t e = entries; e + kEntryBytes <= end; e += kEntryBytes) {
         uint32_t first = R16(e);
         uint32_t dwords = R16(e + 2);
         if (!dwords || first * 4 + dwords > kConstDwords) break;
-        std::memcpy(HostPtr(dev + kDevConsts + first * 16), HostPtr(base + R32(e + 4)), dwords * 4);
+        fn(first, dwords, R32(e + 4));
     }
+}
+
+// the float constants a shader's compiler fixed, which the library has the GPU load from the shader's data as the
+// draw binds it: written over the device's constants, as the GPU's are
+void LoadLiterals(uint32_t dev, uint32_t shader, uint32_t block_at, uint32_t base_at) {
+    ForLiterals(shader, block_at, [&](uint32_t first, uint32_t dwords, uint32_t data) {
+        std::memcpy(HostPtr(dev + kDevConsts + first * 16), HostPtr(R32(shader + base_at) + data), dwords * 4);
+    });
 }
 
 // Constants the GPU loads from the title's memory as it runs the draws after the load. The title marks their
@@ -998,6 +1005,25 @@ private:
     SentState* state_;
 };
 
+// Colour masks the title has the GPU set while it records, each for some runs, until a setter marks the mask changed
+struct SentMask {
+    uint32_t predicate = 0;
+    uint32_t value = 0;
+};
+constexpr uint32_t kDirtyRegs = 16;                    // the dirty word of registers 0x2000 to 0x220B
+constexpr uint64_t kDirtyColorMask = 1ull << (63 - 26);
+std::unordered_map<uint32_t, std::vector<SentMask>> g_masks;  // by recording device, locked as g_loads
+std::atomic<bool> g_masks_used = false;
+
+void MasksFor(uint32_t dev, std::vector<SentMask>& out) {
+    out.clear();
+    if (!g_masks_used.load(std::memory_order_acquire)) return;
+    if (R64(dev + kDevConstDirty + kDirtyRegs) & kDirtyColorMask) return;
+    std::shared_lock lock(g_loads_lock);
+    auto it = g_masks.find(dev);
+    if (it != g_masks.end()) out = it->second;
+}
+
 // a draw's shaders and their link, under g_shader_lock; false when the vertex shader is not known
 bool ReadShaders(uint32_t dev, gpu::State& s, ShaderEntry*& vs) {
     vs = FindShader(R32(dev + kDevVertexShader), true);
@@ -1057,6 +1083,24 @@ constexpr size_t kBoolBytes = 8 * 4;
 constexpr size_t kLoopBytes = 32 * 4;
 constexpr size_t kFetchBytes = 32 * 6 * 4;
 
+// State a recorded draw takes from the device that runs its buffer: what the buffer inherits and the recording left
+// alone. Recorded draws never clear dirty bits here, so a clean one means just that.
+constexpr uint32_t kDirtyWords = 5;
+constexpr uint64_t kDirtyBools = 0xFFull << 56;  // of word 4, for every bool and loop constant
+
+struct InheritedParts {
+    bool any = false;
+    uint64_t words[kDirtyWords] = {};  // as the dirty words
+    uint64_t consts[8] = {};           // a bit per float constant, literals left out
+};
+
+// the running device's state as the run was asked for
+struct RunnerState {
+    uint32_t regs[gpu::kRegCount];
+    std::array<uint8_t, kConstBytes + kBoolBytes + kLoopBytes + kFetchBytes> bank_bytes;
+    std::vector<GpuLoad> loads;
+};
+
 enum class RecordedOp { Draw, Clear, Resolve, Hook };
 
 struct Recorded {
@@ -1081,6 +1125,9 @@ struct Recorded {
     std::vector<GpuLoad> loads;     // read again each time it runs, as the GPU does
     uint32_t predicate = 0;         // the runs it is for, 0 for all
     std::shared_ptr<const Indices> corners;  // a tessellated draw's
+    InheritedParts inherited;
+    std::vector<SentMask> masks;  // the colour masks sent for it
+    uint32_t mask = 0;            // the recording device's, for runs none of them is for
 
     // as constructed, keeping what the vectors hold allocated
     void Reset() {
@@ -1103,6 +1150,8 @@ struct Recorded {
         loads.clear();
         predicate = 0;
         corners.reset();
+        inherited.any = false;
+        masks.clear();
     }
 };
 
@@ -1227,6 +1276,71 @@ void PointBanks(Recorded& r) {
     r.state.fetch = from + kConstBytes + kBoolBytes + kLoopBytes;
 }
 
+// the constants a shader's literals are written to are the draw's own
+void LeaveOutLiterals(uint32_t shader, uint32_t block_at, uint64_t (&consts)[8]) {
+    ForLiterals(shader, block_at, [&](uint32_t first, uint32_t dwords, uint32_t) {
+        for (uint32_t r = first; r < first + (dwords + 3) / 4; r++) consts[r / 64] &= ~(1ull << (r % 64));
+    });
+}
+
+void FindInherited(uint32_t dev, uint32_t buffer, InheritedParts& out) {
+    if (!buffer || XDK_CommandBuffer_Inherit == xdk::kUnknown) return;
+    out.any = true;
+    for (uint32_t i = 0; i < kDirtyWords; i++) {
+        out.words[i] = R64(buffer + XDK_CommandBuffer_Inherit + i * 8) & ~R64(dev + kDevConstDirty + i * 8);
+    }
+    std::fill(std::begin(out.consts), std::end(out.consts), 0);
+    for (uint32_t stage = 0; stage < 2; stage++) {
+        for (uint64_t m = __builtin_bitreverse64(out.words[stage]); m; m &= m - 1) {
+            uint32_t r = stage * kStageRegs + uint32_t(std::countr_zero(m)) * 4;
+            out.consts[r / 64] |= 0xFull << (r % 64);
+        }
+    }
+    if (!HasLiterals()) return;
+    LeaveOutLiterals(R32(dev + kDevVertexShader), kVsLiterals, out.consts);
+    LeaveOutLiterals(R32(dev + kDevPixelShader), kPsLiterals, out.consts);
+}
+
+// the runner's registers, bools, loops and fetch constants into the draw
+void InheritState(Recorded& r, const RunnerState& from) {
+    if (!r.inherited.any) return;
+    // bits first to last of a dirty word are registers from reg on
+    struct Run {
+        uint32_t word, first, last, reg;
+    };
+    constexpr Run kRuns[] = {{2, 6, 21, 0x000}, {2, 22, 42, 0x100}, {2, 47, 51, 0x180}, {2, 52, 63, 0x200},
+                             {3, 9, 29, 0x280}, {4, 18, 25, 0x380}, {4, 26, 63, 0x300}};
+    for (const Run& run : kRuns) {
+        for (uint32_t b = run.first; b <= run.last; b++) {
+            if (!(r.inherited.words[run.word] >> (63 - b) & 1)) continue;
+            r.state.regs[run.reg + b - run.first] = from.regs[run.reg + b - run.first];
+        }
+    }
+    if (r.inherited.words[4] & kDirtyBools) {
+        std::memcpy(r.bank_bytes.data() + kConstBytes, from.bank_bytes.data() + kConstBytes, kBoolBytes + kLoopBytes);
+    }
+    constexpr uint32_t kSlotBytes = 6 * 4;
+    constexpr size_t kFetchAt = kConstBytes + kBoolBytes + kLoopBytes;
+    for (uint32_t i = 0; i < 32; i++) {
+        if (!(r.inherited.words[3] >> (31 - i) & 1)) continue;
+        size_t at = kFetchAt + i * kSlotBytes;
+        std::memcpy(r.bank_bytes.data() + at, from.bank_bytes.data() + at, kSlotBytes);
+    }
+}
+
+void InheritConstants(Recorded& r, const RunnerState& from) {
+    if (!r.inherited.any) return;
+    for (uint32_t w = 0; w < 8; w++) {
+        for (uint64_t m = r.inherited.consts[w]; m;) {
+            uint32_t first = uint32_t(std::countr_zero(m));
+            uint32_t run = uint32_t(std::countr_one(m >> first));
+            size_t at = (w * 64 + first) * kRegBytes;
+            std::memcpy(r.bank_bytes.data() + at, from.bank_bytes.data() + at, run * kRegBytes);
+            m = run + first < 64 ? m & (~0ull << (first + run)) : 0;
+        }
+    }
+}
+
 // a draw's state read whole as the device has it now; false when its shaders are not known. Only the shaders are
 // shared, so the title's recording threads draw side by side as on the console; g_lock only for a shader's first read
 bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t up_bytes, uint32_t up_stride,
@@ -1269,6 +1383,11 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
     std::copy(std::begin(read), std::end(read), t_read);
     CleanLoads(dev, loads, r.loads);
     r.predicate = PredicateOf(dev);
+    if (uint32_t buffer = RecordingTo(dev)) {
+        FindInherited(dev, buffer, r.inherited);
+        MasksFor(dev, r.masks);
+        r.mask = r.state.Reg(gpu::kRbColorMask);
+    }
     r.draw = a;
     // read where the title keeps it until a fence passes the run, as the GPU reads it; user pointer data is copied
     r.draw.fenced = kFencesFollowDraws && !up_stride;
@@ -1355,8 +1474,16 @@ RunTiling TilingNow() {
 }
 
 // a recorded command's banks, tiling and fences as it runs; its constant loads apart, as a batch's lanes apply them
-void ReadyState(Recorded& r, const RunTiling& tiling, uint64_t fences) {
+void ReadyState(Recorded& r, const RunTiling& tiling, uint64_t fences, const RunnerState* runner = nullptr) {
     if (r.banks) PointBanks(r);
+    if (runner) InheritState(r, *runner);
+    if (!r.masks.empty()) {
+        uint32_t& mask = r.state.regs[gpu::kRbColorMask - gpu::kRegFirst];
+        mask = r.mask;
+        for (const SentMask& m : r.masks) {
+            if (Selected(m.predicate, tiling.select)) mask = m.value;
+        }
+    }
     r.state.tiled_width = tiling.width;
     r.state.tiled_height = tiling.height;
     r.state.predicated = tiling.predicated;
@@ -1477,7 +1604,8 @@ std::shared_ptr<Commands> TakeRecorded(uint32_t buffer, uint32_t select) {
 }
 
 // a list's first size commands on the render thread, in order
-void RunList(gpu::Backend& renderer, Commands& list, size_t size, const RunTiling& tiling, uint64_t fences) {
+void RunList(gpu::Backend& renderer, Commands& list, size_t size, const RunTiling& tiling, uint64_t fences,
+             const RunnerState* runner = nullptr) {
     // a run of draws goes as one batch, which the renderer may record on several threads
     for (size_t i = 0; i < size;) {
         size_t end = i;
@@ -1497,17 +1625,35 @@ void RunList(gpu::Backend& renderer, Commands& list, size_t size, const RunTilin
             if (first + k + kReadAhead < end) {
                 PrefetchSlot(list[first + k + kReadAhead], r.state.kept_regs, kNoBlocks);
             }
-            ReadyState(r, tiling, fences);
+            ReadyState(r, tiling, fences, runner);
             s = &r.state;
             a = &r.draw;
         };
         auto finish = [&, first = i](size_t k) {
             Recorded& r = list[first + k];
+            if (runner) InheritConstants(r, *runner);
             ApplyLoads(r.loads, tiling.select, r.bank_bytes.data());
         };
         renderer.DrawBatch(end - i, get, finish);
         i = end;
     }
+}
+
+// the state a command buffer's draws may take from the device that runs it, null when the layout does not say
+std::shared_ptr<RunnerState> ReadRunner(uint32_t dev) {
+    if (XDK_CommandBuffer_Inherit == xdk::kUnknown) return nullptr;
+    auto out = std::make_shared<RunnerState>();
+    SentInPlace sent(dev);
+    gpu::State s;
+    ReadRegisters(dev, s, nullptr, false);
+    std::copy(std::begin(s.regs), std::end(s.regs), out->regs);
+    uint8_t* to = out->bank_bytes.data();
+    std::memcpy(to, HostPtr(dev + kDevConsts), kConstBytes);
+    std::memcpy(to + kConstBytes, HostPtr(dev + kDevBools), kBoolBytes);
+    std::memcpy(to + kConstBytes + kBoolBytes, HostPtr(dev + kDevLoops), kLoopBytes);
+    std::memcpy(to + kConstBytes + kBoolBytes + kLoopBytes, HostPtr(dev + kDevFetch), kFetchBytes);
+    LoadsFor(dev, out->loads);
+    return out;
 }
 
 // the title goes on as the GPU's commands would run behind it
@@ -1519,9 +1665,18 @@ void Replay(uint32_t dev, uint32_t buffer, uint32_t select) {
     size_t size = list->size();
     RunTiling tiling = TilingNow();
     tiling.select = select;
-    Backend()->Run([list, size, tiling](gpu::Backend& renderer, uint64_t fences) {
-        RunList(renderer, *list, size, tiling, fences);
+    std::shared_ptr<RunnerState> runner = ReadRunner(dev);
+    Backend()->Run([list, size, tiling, runner](gpu::Backend& renderer, uint64_t fences) {
+        if (runner) ApplyLoads(runner->loads, ~0u, runner->bank_bytes.data());
+        RunList(renderer, *list, size, tiling, fences, runner.get());
     });
+    if (!runner) return;
+    // what the buffer may have changed is sent again, as the library marks it
+    for (uint32_t i = 0; i < kDirtyWords; i++) {
+        constexpr uint32_t kPersist = kDirtyWords * 8;  // the state it leaves as it was, after what it inherits
+        uint32_t at = dev + kDevConstDirty + i * 8;
+        W64(at, R64(at) | ~R64(buffer + XDK_CommandBuffer_Inherit + kPersist + i * 8));
+    }
 }
 
 // fetch dword 1: format and base, big endian in s.fetch
@@ -2345,10 +2500,48 @@ PPC_FUNC(GUEST(D3DDevice_BeginCommandBuffer)) {
         g_loads[dev].clear();
         g_sent.erase(dev);
         g_predicates.erase(dev);
+        g_masks.erase(dev);
     }
     GUEST_ORIG(D3DDevice_BeginCommandBuffer)(ctx, base);
     std::lock_guard lock(g_lock);
     g_buffers[buffer].Clear();
+}
+#endif
+
+#ifdef SUB_D3DCommandBuffer_CreateClone
+// (command buffer, flags): the clone runs what the buffer holds now; recording into either again takes another list
+HLE_AFTER(D3DCommandBuffer_CreateClone) {
+    uint32_t clone = uint32_t(ctx.r[3]);
+    if (!clone) return;
+    std::lock_guard lock(g_lock);
+    FlushAllVertices();
+    RecordedList& from = g_buffers[a[0]];
+    RecordedList& to = g_buffers[clone];
+    to.lists = {from.lists[from.at]};
+    to.at = 0;
+}
+#endif
+
+#ifdef SUB_D3DDevice_GpuSetColorMask
+// (device, mask): the GPU's colour mask until a setter changes it, for the runs being recorded for
+HLE_FUNC(D3DDevice_GpuSetColorMask) {
+    uint32_t dev = a[0];
+    if (!RecordingTo(dev)) {
+        uint8_t mask[4];
+        uint32_t big = __builtin_bswap32(a[1]);
+        std::memcpy(mask, &big, 4);
+        uint32_t at = XDK_Device_Reg2100 + (gpu::kRbColorMask - 0x2100) * 4;
+        d3d::SendState(dev, {at, 4, kDevConstDirty + kDirtyRegs, kDirtyColorMask}, mask);
+        return 0;
+    }
+    uint32_t predicate = PredicateOf(dev);
+    bool changed = R64(dev + kDevConstDirty + kDirtyRegs) & kDirtyColorMask;
+    std::lock_guard lock(g_loads_lock);
+    std::vector<SentMask>& masks = g_masks[dev];
+    if (changed || !predicate) masks.clear();
+    masks.push_back({predicate, a[1]});
+    g_masks_used.store(true, std::memory_order_release);
+    return 0;
 }
 #endif
 
@@ -2558,7 +2751,18 @@ HLE_FUNC(D3DDevice_GpuBeginShaderConstantF4) {
         mem::FreeSystem(*room);
         delete room;
     };
-    AddLoad(a[0], {first, count, at, 0, {new uint32_t(at), free_room}});
+    std::shared_ptr<const uint32_t> room(new uint32_t(at), free_room);
+    {
+        // a tile's own constants (its offset): the host draws every tile at once, so the first tile's stand
+        constexpr uint32_t kFirstTile = 3;
+        static std::shared_ptr<const uint32_t> unused;  // under g_lock, the title still writes into it
+        std::lock_guard lock(g_lock);
+        if (!RecordingTo(a[0]) && g_tiling.on && g_tiling.select && !(g_tiling.select & kFirstTile)) {
+            unused = std::move(room);
+            return at;
+        }
+    }
+    AddLoad(a[0], {first, count, at, 0, std::move(room)});
     return at;
 }
 #endif

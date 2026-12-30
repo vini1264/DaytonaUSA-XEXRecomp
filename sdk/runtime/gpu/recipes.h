@@ -78,6 +78,9 @@ public:
     std::vector<ShaderBuild> Missing(ShaderTarget first);
     // every recipe with its shaders for target
     Set Build(ShaderTarget target, bool barycentrics, const Runner& run);
+    // a pixel shader of the game's files: what the recipes don't draw it with is guessed from those of shaders with
+    // the same inputs. inputs: its container's semantics
+    void AddSource(std::vector<uint32_t> code, std::vector<uint32_t> inputs, int8_t vpos);
     // any thread
     void Record(Recipe r, const Shader& vs, const Shader* ps);
 
@@ -86,6 +89,20 @@ private:
         ShaderStage stage = ShaderStage::Vertex;
         std::vector<uint32_t> code;
     };
+    struct Source {
+        std::vector<uint32_t> code;
+        std::vector<uint32_t> inputs;
+        int8_t vpos = -1;
+        uint8_t trim = 0;
+        bool samples = false;
+    };
+    // vs 0: only the pixel shader is known, for want of a shader like it in the recipes
+    struct Guesses {
+        std::vector<Recipe> recipes;
+        std::vector<Recipe> alone;
+    };
+    Guesses Guess() const;
+    const std::vector<uint32_t>& CodeOf(uint64_t hash) const;
     void Read();
     void ReadMicrocode();
     void ReadRecipes();
@@ -96,6 +113,7 @@ private:
     std::vector<Recipe> recipes_;
     std::unordered_set<uint64_t> known_;
     std::unordered_map<uint64_t, Microcode> microcode_;
+    std::unordered_map<uint64_t, Source> sources_;  // by hash, never written to share
 };
 
 // a draw's; K and B: a renderer's state key and Bound, strip: its topology is one

@@ -23,6 +23,7 @@ constexpr uint32_t kStateGamepad = 0x4;
 constexpr uint32_t kKeystrokeFlags = 0x4;
 constexpr uint32_t kKeystrokeUser = 0x6;
 constexpr uint32_t kKeystrokeHid = 0x7;
+constexpr uint32_t kFlagGamepad = 0x1;   // XINPUT_FLAG_GAMEPAD
 constexpr uint32_t kFlagKeyboard = 0x2;  // XINPUT_FLAG_KEYBOARD
 constexpr uint32_t kFlagAnyUser = 0x40000000;
 
@@ -55,13 +56,9 @@ bool SamePad(const input::Pad& a, const input::Pad& b) {
 std::array<input::Pad, kPorts> g_last;
 std::array<uint32_t, kPorts> g_packet = {};
 
-}  // namespace
-
-// (user, flags, capabilities out)
-XAM_EXPORT(0x190, XamInputGetCapabilities) {
-    int port = PortOf(a[0]);
+uint32_t Capabilities(uint32_t user, uint32_t c) {
+    int port = PortOf(user);
     if (port < 0 || !input::Poll(port).connected) return kErrorDeviceNotConnected;
-    uint32_t c = a[2];
     std::memset(HostPtr(c), 0, 0x14);
     W8(c, kDevTypeGamepad);
     W8(c + 1, kDevSubtypeGamepad);
@@ -77,6 +74,17 @@ XAM_EXPORT(0x190, XamInputGetCapabilities) {
     W16(c + kCapsVibration, 0xFFFF);
     W16(c + kCapsVibration + 2, 0xFFFF);
     return kErrorSuccess;
+}
+
+}  // namespace
+
+// (user, flags, capabilities out)
+XAM_EXPORT(0x190, XamInputGetCapabilities) { return Capabilities(a[0], a[2]); }
+
+// (1, user, flags, capabilities out) flags ask for one kind of device, only gamepads are here
+XAM_EXPORT(0x2AD, XamInputGetCapabilitiesEx) {
+    if ((a[2] & 0xFF) && !(a[2] & kFlagGamepad)) return kErrorDeviceNotConnected;
+    return Capabilities(a[1], a[3]);
 }
 
 // (user, flags, state out)

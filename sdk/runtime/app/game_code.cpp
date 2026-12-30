@@ -25,9 +25,11 @@
 #include "core/log.h"
 #include "cpu/dispatch.h"
 #include "gpu/recipes.h"
+#include "xdk/shader_files.h"
 #include "hook_exports.h"  // exports the [[hook]] functions the DLL imports
 #include "image_symbols.h"
 #include "kernel/disc.h"
+#include "kernel/kernel.h"
 
 extern const char kImageSha1[];  // the xex recompiled into this executable, written by xex_recomp
 
@@ -1039,15 +1041,40 @@ unsigned ShaderThreads(size_t builds) {
     return unsigned(std::clamp<uint64_t>(by_memory, 1, most));
 }
 
+bool ReadShaderFile(const GameFiles& game, const char* path, std::vector<uint8_t>& out) {
+    if (std::ifstream f{game.dir / path, std::ios::binary}) {
+        out.assign(std::istreambuf_iterator<char>(f), {});
+        return true;
+    }
+    const kernel::Disc* disc = kernel::MountedDisc();
+    return disc && disc->Load(path, out);
+}
+
+void AddGameShaders(const GameFiles& game) {
+    std::vector<uint8_t> bytes;
+    for (const char* path : kGame.shader_files) {
+        if (ReadShaderFile(game, path, bytes)) d3d::AddPixelShaders(bytes);
+        else LOGR("Shaders: %s not found", path);
+    }
+    // Boot tells the player when it does not load
+    if (kGame.shaders_in_xex && kernel::LoadTitleImage(game.xex, game.update, IMAGE_XEX)) {
+        d3d::AddPixelShaders(kernel::LoadedImage().memory);
+    }
+}
+
 }  // namespace
 
-void PrepareShaders() {
+void PrepareShaders(const GameFiles& game) {
     int64_t start = NowMs();
+    AddGameShaders(game);
+    int64_t read = NowMs() - start;
     Renderer r = Get().renderer;
     gpu::ShaderTarget chosen = r == Renderer::Vulkan  ? gpu::ShaderTarget::Spirv
                                : r == Renderer::D3D11 ? gpu::ShaderTarget::Dxbc
                                                       : gpu::ShaderTarget::Dxil;
     std::vector<gpu::ShaderBuild> builds = gpu::Recipes::Shared().Missing(chosen);
+    LOGR("Shaders: %zu to build, looked up in %lld ms, %lld of them reading the game's files", builds.size(),
+         static_cast<long long>(NowMs() - start), static_cast<long long>(read));
     if (builds.empty()) return;
     g_shaders.total = builds.size();
     unsigned count = ShaderThreads(builds.size());

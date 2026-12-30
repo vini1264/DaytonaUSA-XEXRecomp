@@ -63,6 +63,7 @@ const app::GameInfo app::kGame = {
     .compiler_colours = {},               // first start compiler window, 0xFFRRGGBB as the F10 menu; 0 the default
     .frame_aspect = aspect_ratio::Frame,  // in a race the shape picked, the window's by default
     .widest_aspect = aspect_ratio::Race,
+    .small_target_heaps = true,           // 64 MB heaps stay part empty here
     .title_frame_rate = true,             // locked to the game's own rate; drop it once its speed is proven above
     .keyboard = true,                     // src feeds it the keyboard and mouse, INPUT DEVICES offers them
 };

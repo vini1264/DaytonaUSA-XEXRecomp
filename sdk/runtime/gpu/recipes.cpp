@@ -1,5 +1,6 @@
 #include "gpu/recipes.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -17,6 +18,7 @@ constexpr uint32_t kRecipeHeader[4] = {0x34525058, sizeof(RecipeState), sizeof(S
 constexpr uint32_t kMicrocodeHeader[1] = {0x31434D58};
 constexpr uint32_t kMaxDwords = 1 << 18;
 constexpr uint32_t kMaxLayouts = 256;
+constexpr size_t kGuessedStates = 16;  // a shader's most, the states most shaders share first
 
 struct MicrocodeRecord {
     uint64_t hash = 0;
@@ -189,6 +191,96 @@ void Recipes::Record(Recipe r, const Shader& vs, const Shader* ps) {
     recipes_.push_back(std::move(r));
 }
 
+// under lock_
+const std::vector<uint32_t>& Recipes::CodeOf(uint64_t hash) const {
+    auto it = microcode_.find(hash);
+    return it != microcode_.end() ? it->second.code : sources_.at(hash).code;
+}
+
+void Recipes::AddSource(std::vector<uint32_t> code, std::vector<uint32_t> inputs, int8_t vpos) {
+    ShaderInfo info;
+    TranslateShader(ShaderStage::Pixel, code.data(), code.size(), ShaderOptions{}, info);
+    uint64_t hash = Hash64(code.data(), code.size() * 4);
+    std::lock_guard lock(lock_);
+    sources_.try_emplace(hash, Source{std::move(code), std::move(inputs), vpos, TrimOf(&info, vpos),
+                                      !info.textures.empty()});
+}
+
+// under lock_
+Recipes::Guesses Recipes::Guess() const {
+    // how the recipes draw, whatever the pixel shader
+    struct Draw {
+        Recipe recipe;
+        const Source* source;
+        size_t uses = 0;
+    };
+    std::vector<Draw> draws;
+    std::unordered_map<uint64_t, size_t> at;
+    std::unordered_map<uint64_t, std::vector<ShaderOptions>> forms;  // each drawn source's
+    for (const Recipe& r : recipes_) {
+        auto s = sources_.find(r.ps);
+        if (s == sources_.end() || r.ps_opt.variant) continue;
+        Recipe d = r;
+        d.ps_opt = {};
+        d.ps_opt.alpha_test = r.ps_opt.alpha_test;
+        d.ps_opt.motion = r.ps_opt.motion;
+        d.ps_opt.title_depth = r.ps_opt.title_depth;
+        d.ps_opt.vpos_reg = r.ps_opt.vpos_reg;
+        d.ps_opt.trim = r.ps_opt.trim;
+        d.ps = 0;
+        uint64_t key = Hash64(s->second.inputs.data(), s->second.inputs.size() * 4, KeyOf(d));
+        auto [it, added] = at.emplace(key, draws.size());
+        if (added) draws.push_back({std::move(d), &s->second});
+        draws[it->second].uses++;
+        std::vector<ShaderOptions>& known = forms[r.ps];
+        auto same = [&](const ShaderOptions& o) { return std::memcmp(&o, &r.ps_opt, sizeof(o)) == 0; };
+        if (std::none_of(known.begin(), known.end(), same)) known.push_back(r.ps_opt);
+    }
+    std::stable_sort(draws.begin(), draws.end(), [](const Draw& a, const Draw& b) { return a.uses > b.uses; });
+
+    Guesses g;
+    std::unordered_set<uint64_t> made;
+    for (const auto& [hash, s] : sources_) {
+        std::vector<ShaderOptions> tries;
+        bool drawn = forms.contains(hash);
+        if (drawn) {
+            tries = forms[hash];
+        } else {
+            // the title's textures, or resolves
+            ShaderOptions o;
+            o.vpos_reg = s.vpos;
+            o.trim = s.trim;
+            if (s.samples) tries.push_back(o);
+            std::fill(std::begin(o.plain), std::end(o.plain), s.samples);
+            tries.push_back(o);
+        }
+        size_t states = 0;
+        for (const Draw& d : draws) {
+            if (states == kGuessedStates) break;
+            if (d.source->inputs != s.inputs || d.source->vpos != s.vpos || d.source->trim != s.trim) continue;
+            states++;
+            for (const ShaderOptions& o : tries) {
+                Recipe r = d.recipe;
+                r.ps = hash;
+                r.ps_opt = o;
+                r.ps_opt.alpha_test = d.recipe.ps_opt.alpha_test;
+                r.ps_opt.motion = d.recipe.ps_opt.motion;
+                r.ps_opt.title_depth = d.recipe.ps_opt.title_depth;
+                uint64_t key = KeyOf(r);
+                if (!known_.contains(key) && made.insert(key).second) g.recipes.push_back(std::move(r));
+            }
+        }
+        if (states || drawn) continue;
+        for (ShaderOptions& o : tries) {
+            for (bool test : {false, true}) {
+                o.alpha_test = test;
+                g.alone.push_back({0, hash, {}, o});
+            }
+        }
+    }
+    return g;
+}
+
 Recipes::Set Recipes::Build(ShaderTarget target, bool barycentrics, const Runner& run) {
     Set set;
     std::vector<const std::vector<uint32_t>*> code;
@@ -196,13 +288,15 @@ Recipes::Set Recipes::Build(ShaderTarget target, bool barycentrics, const Runner
         std::lock_guard lock(lock_);
         Read();
         set.recipes = recipes_;
+        Guesses guessed = Guess();
+        std::move(guessed.recipes.begin(), guessed.recipes.end(), std::back_inserter(set.recipes));
         std::unordered_map<uint64_t, size_t> at;
         auto place = [&](const Recipe& r, ShaderStage stage) {
             auto [it, added] = at.emplace(VariantOf(r, stage), set.built.size());
             if (added) {
                 set.built.push_back({&r, stage, {}});
                 // a map's values stay put as others are added
-                code.push_back(&microcode_.at(stage == ShaderStage::Vertex ? r.vs : r.ps).code);
+                code.push_back(&CodeOf(stage == ShaderStage::Vertex ? r.vs : r.ps));
             }
             return it->second;
         };
@@ -231,22 +325,35 @@ std::vector<ShaderBuild> Recipes::Missing(ShaderTarget first) {
     Read();
     std::vector<ShaderBuild> builds;
     std::unordered_set<uint64_t> seen;
+    std::unordered_set<uint64_t> texts;
     std::vector<uint8_t> found;
     auto look = [&](const Recipe& r, ShaderStage stage) {
         if (!seen.insert(VariantOf(r, stage)).second) return;
-        const std::vector<uint32_t>& code = microcode_.at(stage == ShaderStage::Vertex ? r.vs : r.ps).code;
+        const std::vector<uint32_t>& code = CodeOf(stage == ShaderStage::Vertex ? r.vs : r.ps);
         for (ShaderTarget target : {ShaderTarget::Dxil, ShaderTarget::Dxbc, ShaderTarget::Spirv}) {
             bool both = stage == ShaderStage::Pixel && target != ShaderTarget::Dxbc;
             for (int barycentrics = 0; barycentrics <= int(both); barycentrics++) {
                 ShaderBuild b{target, ProfileOf(stage, target, barycentrics),
                               Translate(r, stage, code, target, barycentrics)};
+                // two guesses may translate the same
+                if (!texts.insert(Hash64(b.hlsl.data(), b.hlsl.size(), uint64_t(target) * 2 + barycentrics)).second) {
+                    continue;
+                }
                 if (!FindHlsl(b.hlsl, b.profile, found, target)) builds.push_back(std::move(b));
             }
         }
     };
-    for (const Recipe& r : recipes_) {
+    auto both = [&](const Recipe& r) {
         look(r, ShaderStage::Vertex);
         if (r.ps) look(r, ShaderStage::Pixel);
+    };
+    Guesses guessed = Guess();
+    for (const Recipe& r : recipes_) both(r);
+    for (const Recipe& r : guessed.recipes) both(r);
+    for (const Recipe& r : guessed.alone) look(r, ShaderStage::Pixel);
+    if (!sources_.empty()) {
+        LOGR("share: %zu pixel shaders in the game's files, %zu recipes guessed for them, %zu without a draw like theirs",
+             sources_.size(), guessed.recipes.size(), guessed.alone.size());
     }
     std::stable_partition(builds.begin(), builds.end(), [&](const ShaderBuild& b) { return b.target == first; });
     return builds;

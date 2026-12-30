@@ -144,12 +144,13 @@ Signatures only store the length and hashes of each function, never any library 
 - **Full CPU Support** - Translates the Xbox 360's integer, floating point, VMX and VMX128 instructions, with the same rounding as the console. C++ exceptions and the ones the game raises itself work as they do on the Xbox 360.
 - **Replaceable Functions** - Any function in the game can be replaced or hooked without editing the generated code.
 - **Faster Rebuilds** - Only files that changed are written again, so small config changes don't rebuild the whole game.
-- **No Game Code in Releases** - Releases ship without any of the game's code. The first start compiles it from the player's own copy.
+- **No Game Code in Releases** - Releases ship without any of the game's code. The first start compiles it from the player's own copy. The exception is `share`: copy `microcode_all.bin` and `recipes_all.bin` from the exe's `share` folder to one in your repository and players get every shader you recorded built on their first start, but the first file holds the game's own shaders.
 
 ### Xbox 360 Support
 - **XEX Loading** - Reads retail `.xex` files as they are on the disc, so they don't need to be decrypted or unpacked first.
 - **Kernel and XAM** - Implements the threads, fibers, files, memory, crypto, saves and profiles that games use.
 - **Direct3D 9** - Implements the Xbox 360's version of Direct3D 9. The game's shaders are translated to HLSL, and drawing runs on its own thread.
+- **Shaders Built Ahead** - Every shader and pipeline the game draws with is recorded in the `share` folder beside the exe, and built for all three renderers before the game starts from then on. Compiled pixel shaders in the game's own files, plain or gzipped, can be built on the first start by listing the files in `shader_files` in `game_info.cpp`, or with `shaders_in_xex` for those in the `.xex`.
 - **Custom Rendering** - Your port can add its own passes, render targets and shader changes on every renderer through `gpu::RenderHooks`.
 - **XAudio and XAudio2** - Implements both of the Xbox 360's audio engines, with XMA decoded through FFmpeg.
 - **Switching Between XEXs** - Starts the matching exe when the game loads another `.xex`, and keeps the picture on screen while it does.

@@ -3144,13 +3144,6 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const PassInfo& p, VkFormat format,
     return it->second;
 }
 
-// the pass's constants, views and samplers. NVIDIA's driver takes the draws' constants at the offset they had before the
-// push for bound still, and the pass's stay in their place: the next draw uploads its own again
-void VulkanBackend::PushPassSet(const VkWriteDescriptorSet* w, uint32_t count) {
-    vkCmdPushDescriptorSetKHR(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pass_layout_, 0, count, w);
-    L().const_epoch_now++;
-}
-
 // src, readable, over vp into dst's view of level; c in b0, the linear sampler at s0
 void VulkanBackend::RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat dst_format, VkImageView src,
                             const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples,
@@ -3161,6 +3154,13 @@ void VulkanBackend::RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat d
     std::memcpy(cb.cpu, &c, sizeof(c));
     BeginRendering(dst, dst_view, level);
     DrawStrip(pipeline, cb, src, vp, scissor);
+}
+
+// the pass's constants, views and samplers. NVIDIA's driver takes the draws' constants at the offset they had before the
+// push for bound still, and the pass's stay in their place: the next draw uploads its own again
+void VulkanBackend::PushPassSet(const VkWriteDescriptorSet* w, uint32_t count) {
+    vkCmdPushDescriptorSetKHR(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pass_layout_, 0, count, w);
+    L().const_epoch_now++;
 }
 
 // a pass's strip into the open instance, PassConstants in cb

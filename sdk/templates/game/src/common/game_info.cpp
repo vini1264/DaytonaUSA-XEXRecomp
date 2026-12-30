@@ -31,5 +31,7 @@ const app::GameInfo app::kGame = {
     .font = nullptr,                      // reads a .ttf from the game's files for the F10 panel
     .picture_font = nullptr,              // or its letters as a picture
     .compiler_colours = {},               // first start compiler window, 0xFFRRGGBB as the F10 menu; 0 the default
+    .shader_files = {},                   // files holding its compiled pixel shaders, built before it starts
+    .shaders_in_xex = false,              // the xex holds some too
     .keyboard = false,                    // src feeds it the keyboard and mouse, INPUT DEVICES offers them
 };

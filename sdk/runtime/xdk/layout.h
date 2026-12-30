@@ -383,6 +383,10 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_Device_CommandBuffer
 #define XDK_Device_CommandBuffer 0xFFFFFFFFu
 #endif
+// a command buffer's five words of state it takes from the device that runs it, in the order of the dirty words
+#ifndef XDK_CommandBuffer_Inherit
+#define XDK_CommandBuffer_Inherit 0xFFFFFFFFu
+#endif
 #ifndef XDK_AsyncCall_State
 #define XDK_AsyncCall_State 0xFFFFFFFFu
 #endif
