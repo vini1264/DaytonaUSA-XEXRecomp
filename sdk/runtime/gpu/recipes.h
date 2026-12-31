@@ -11,11 +11,13 @@
 #include <utility>
 #include <vector>
 
+#include "gpu/embedded.h"
 #include "gpu/shader_object.h"
 #include "gpu/shaders.h"
 #include "gpu/state.h"
 
-// share\: the title's microcode and the pipelines its draws used, by the microcode's hash, made before the first frame
+// The pipelines the title's draws used, by their microcode's hash, made before the first frame: those built into the
+// executable (config\pipelines.txt) and those recorded in cache\ since, with the microcode the executable lacks
 namespace gpu {
 
 // the title's own values: no renderer, render scale or MSAA setting in them
@@ -45,7 +47,9 @@ struct Recipe {
     FetchLayouts layouts;
 };
 
-// a shader share lacks for one renderer
+uint64_t KeyOf(const Recipe& r);
+
+// a recipe's shader for one renderer
 struct ShaderBuild {
     ShaderTarget target = ShaderTarget::Dxil;
     const wchar_t* profile = nullptr;
@@ -69,18 +73,34 @@ public:
         std::vector<Recipe> recipes;
         std::vector<Built> built;
         std::vector<Use> uses;
-        size_t compiled = 0;  // those share did not hold
+        size_t compiled = 0;  // those the cache did not hold
     };
     using Runner = std::function<void(size_t count, const std::function<void(size_t)>& job)>;
 
     static Recipes& Shared();
-    // every renderer's, with and without barycentrics so share holds them for any GPU; first's come first
-    std::vector<ShaderBuild> Missing(ShaderTarget first);
+    // the executable says where each of its recipes' shaders is: the title's files are not needed
+    static bool FilesKnown();
+    // every renderer's the cache lacks, with and without barycentrics so the executable holds them for any GPU
+    std::vector<ShaderBuild> Builds();
+    // one renderer's that neither the executable nor the cache has; barycentrics is asked only when there are some
+    std::vector<ShaderBuild> Missing(ShaderTarget target, const std::function<bool()>& barycentrics);
+    // xex_shaders': where the shaders of Builds go, by variant
+    std::vector<VariantRecord> Variants();
+    std::vector<Recipe> Guessed();
+    std::vector<uint64_t> InFiles();
     // every recipe with its shaders for target
     Set Build(ShaderTarget target, bool barycentrics, const Runner& run);
-    // a pixel shader of the game's files: what the recipes don't draw it with is guessed from those of shaders with
-    // the same inputs. inputs: its container's semantics
-    void AddSource(std::vector<uint32_t> code, std::vector<uint32_t> inputs, int8_t vpos);
+    // a shader of the game's files. What the recipes don't draw a pixel shader with is guessed from those of shaders
+    // with the same inputs, its container's semantics
+    void AddVertexSource(std::vector<uint32_t> code);
+    void AddPixelSource(std::vector<uint32_t> code, std::vector<uint32_t> inputs, int8_t vpos);
+    // microcode_all.bin's bytes; how many of them are good
+    size_t AddMicrocode(const uint8_t* bytes, size_t size);
+    // the microcode the game's files lack, as microcode_all.bin: what the recipes use, or all of it
+    std::vector<uint8_t> OwnMicrocode(bool all = false);
+    std::vector<Recipe> All();
+    // a shader the title made, so the next start builds it ahead even when it is not drawn. Any thread
+    void Keep(ShaderStage stage, const std::vector<uint32_t>& code);
     // any thread
     void Record(Recipe r, const Shader& vs, const Shader* ps);
 
@@ -88,6 +108,7 @@ private:
     struct Microcode {
         ShaderStage stage = ShaderStage::Vertex;
         std::vector<uint32_t> code;
+        bool in_files = false;
     };
     struct Source {
         std::vector<uint32_t> code;
@@ -102,19 +123,31 @@ private:
         std::vector<Recipe> alone;
     };
     Guesses Guess() const;
-    const std::vector<uint32_t>& CodeOf(uint64_t hash) const;
+    // null when only the executable's table knows it
+    const std::vector<uint32_t>* CodeOf(uint64_t hash) const;
+    using Visit = std::function<void(const Recipe&, ShaderStage, uint64_t variant, const std::vector<uint32_t>* code)>;
+    void EachVariant(const Visit& visit) const;
+    void ReadTables();
     void Read();
     void ReadMicrocode();
+    void ReadEmbeddedRecipes();
     void ReadRecipes();
-    void Keep(const Shader& s);
+    bool Knows(const Recipe& r) const;
+    void KeepLocked(uint64_t hash, ShaderStage stage, const std::vector<uint32_t>& code);
 
     std::mutex lock_;
     bool read_ = false;
     std::vector<Recipe> recipes_;
     std::unordered_set<uint64_t> known_;
     std::unordered_map<uint64_t, Microcode> microcode_;
-    std::unordered_map<uint64_t, Source> sources_;  // by hash, never written to share
+    std::unordered_map<uint64_t, Source> sources_;  // by hash, never written to the cache
+    // the executable's, with FilesKnown
+    std::unordered_map<uint64_t, VariantRecord> variants_;
+    std::unordered_set<uint64_t> in_files_;
+    std::vector<Recipe> guesses_;
 };
+
+constexpr uint32_t kSrgb8888 = 29;  // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, xex_shaders builds without DXGI
 
 // a draw's; K and B: a renderer's state key and Bound, strip: its topology is one
 template <class K, class B>
@@ -130,7 +163,11 @@ RecipeState RecipeOf(const State& s, const K& k, const B& b, uint32_t topology, 
         r.poly_offset[0] = s.RegF(kPaSuPolyOffsetFrontScale) / 16;
         r.poly_offset[1] = k.poly_offset[1];
     }
-    for (uint32_t i = 0; i < 4; i++) r.colors[i] = b.color[i] ? uint32_t(b.color[i]->fmt) : 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!b.color[i]) continue;
+        // an 8888 target is drawn through a view of either form
+        r.colors[i] = GammaForm(s, i, *b.color[i]) ? kSrgb8888 : uint32_t(b.color[i]->fmt);
+    }
     r.depth = b.ds != nullptr;
     r.samples = (b.rt ? b.rt : b.ds)->surface.samples;
     r.topology = topology;

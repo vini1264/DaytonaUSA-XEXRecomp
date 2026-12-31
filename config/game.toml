@@ -9,6 +9,7 @@ out = "generated/game"
 partitions = 32
 title_name = "DAYTONA USA"  # shown in the window and message boxes
 library = "DAYTONAUSA.dll"  # <exe>.dll, which the executable delay loads
+shader_files = []  # the search found none outside the xex
 
 # extra entry points
 [functions]

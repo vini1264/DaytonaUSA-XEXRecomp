@@ -62,13 +62,6 @@ void FetchAdjust(const State& s, ShaderOptions& vs_opt, ShaderOptions& ps_opt) {
     if (s.ps) ReadAdjust(s, s.ps->info, ps_opt);
 }
 
-uint8_t TrimOf(const ShaderInfo* ps, int vpos) {
-    int inputs = ps ? ps->inputs : 0;
-    // VPOS takes the register past the title's interpolators
-    if (vpos >= 0 && inputs == vpos + 1) inputs--;
-    return uint8_t((inputs + 1) | (vpos >= 0 ? kTrimSprite : 0));
-}
-
 void TrimPair(const State& s, ShaderOptions& vs_opt, ShaderOptions& ps_opt) {
     // the hooks' own versions may read anything
     if (vs_opt.variant || ps_opt.variant) return;

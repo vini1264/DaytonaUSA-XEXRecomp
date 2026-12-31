@@ -172,6 +172,17 @@ uint32_t Crc32(const std::vector<uint8_t>& data) {
     return ~c;
 }
 
+uint32_t Adler32(const std::vector<uint8_t>& data) {
+    constexpr uint32_t kPrime = 65521;
+    uint32_t a = 1;
+    uint32_t b = 0;
+    for (uint8_t v : data) {
+        a = (a + v) % kPrime;
+        b = (b + a) % kPrime;
+    }
+    return b << 16 | a;
+}
+
 }  // namespace
 
 bool Gunzip(const uint8_t* p, size_t n, std::vector<uint8_t>& out, size_t most) {
@@ -204,4 +215,38 @@ bool Gunzip(const uint8_t* p, size_t n, std::vector<uint8_t>& out, size_t most) 
         return uint32_t(q[0]) | uint32_t(q[1]) << 8 | uint32_t(q[2]) << 16 | uint32_t(q[3]) << 24;
     };
     return word(p) == Crc32(out) && word(p + 4) == uint32_t(out.size());
+}
+
+bool Unzip(const uint8_t* p, size_t n, std::vector<uint8_t>& out, size_t most) {
+    constexpr size_t kHeader = 30;
+    out.clear();
+    if (n < kHeader || p[0] != 'P' || p[1] != 'K' || p[2] != 3 || p[3] != 4) return false;
+    auto half = [&](size_t at) { return uint32_t(p[at]) | uint32_t(p[at + 1]) << 8; };
+    auto word = [&](size_t at) { return half(at) | half(at + 2) << 16; };
+    bool encrypted = half(6) & 1;
+    bool deflated = half(8) == 8;
+    size_t data = kHeader + half(26) + half(28);  // past the name and the extra field
+    if (encrypted || !deflated || data > n) return false;
+    Bits b{p + data, p + n};
+    if (!Inflate(b, out, most)) return false;
+    bool checks_follow = half(6) & 8;  // left at 0 in the header
+    return checks_follow || (word(14) == Crc32(out) && word(22) == uint32_t(out.size()));
+}
+
+bool Unzlib(const uint8_t* p, size_t n, std::vector<uint8_t>& out, size_t most) {
+    constexpr size_t kHeader = 2;
+    constexpr size_t kTrailer = 4;
+    out.clear();
+    if (n < kHeader + kTrailer) return false;
+    bool deflated = (p[0] & 15) == 8 && (p[0] << 8 | p[1]) % 31 == 0;
+    bool needs_dictionary = p[1] & 32;
+    if (!deflated || needs_dictionary) return false;
+    const uint8_t* end = p + n;
+    Bits b{p + kHeader, end};
+    if (!Inflate(b, out, most)) return false;
+    // whole bytes read ahead belong to the trailer
+    p = b.p - b.count / 8;
+    if (end - p < ptrdiff_t(kTrailer)) return false;
+    uint32_t sum = uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | uint32_t(p[3]);
+    return sum == Adler32(out);
 }

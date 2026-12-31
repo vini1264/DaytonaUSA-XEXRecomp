@@ -171,6 +171,7 @@ uint32_t Swizzle(const xenos::TextureFetch& t) {
 struct Target : TargetBase {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11RenderTargetView> gamma_rtv;  // an 8888 target as its gamma form
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> srv;  // the whole target, by sample when multisampled; depth as its float
     // the hooks', made when asked for: a gamma target as linear colour, a depth target's stencil
@@ -270,7 +271,6 @@ struct Exports {
     ComPtr<ID3D11Buffer> buffer;
     ComPtr<ID3D11Buffer> staging;
     ComPtr<ID3D11UnorderedAccessView> view;
-    bool pending = false;  // drawn to since its elements went to guest memory
 };
 
 // a translation of the title's microcode for one set of options
@@ -499,7 +499,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override;
     void Adopt(Shader& s, const std::string& hlsl) override;
     void Draw(const State& s, const DrawArgs& a) override;
-    bool BatchesDraws() const override { return !lanes_.empty() && !hooks_ && !cap_ && !open_queries_; }
+    bool BatchesDraws() const override { return !lanes_.empty() && !draw_hooks_ && !cap_ && !open_queries_; }
     void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override;
@@ -513,6 +513,7 @@ public:
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
+    void RunQueries(const Target& tested);
     bool Lost() override { return lost_.load(std::memory_order_relaxed); }
 
     // RenderContext
@@ -557,6 +558,7 @@ private:
     ComPtr<ID3D11ShaderResourceView> MakeTargetSrv(const Target& t, DXGI_FORMAT fmt);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
+    TargetBase* DrawnTarget(const State& s, uint32_t i) override { return ColorTarget(s, i, TargetHeight(s)); }
     Target* DepthTarget(const State& s, uint32_t height);
     uint32_t SpanTiles(const Target& t) const;
     void ClearTarget(Target& t, uint32_t flags, const float color[4], float z, uint8_t stencil, const RECT* rect);
@@ -578,7 +580,7 @@ private:
                       const ShaderOptions& ps_opt, const RecipeState& r);
     ID3D11VertexShader* VertexShader(const Variant& v);
     ID3D11PixelShader* PixelShader(const Variant& v);
-    bool Async() const { return app::Get().async_shaders && !cap_; }
+    bool Async() { return app::Get().async_shaders && !cap_ && !L().exporting; }
     ID3D11BlendState* BlendState(const StateKey& k);
     ID3D11DepthStencilState* DepthState(const StateKey& k);
     ID3D11RasterizerState* RasterState(const StateKey& k);
@@ -627,7 +629,7 @@ private:
     void BindBuffer(uint32_t stages, uint32_t slot, const void* data, uint32_t size);
     void SetConstantBuffer(ShaderStage stage, uint32_t slot, uint32_t offset, uint32_t size);
     void Unbind();
-    void Prepare(const State& s);
+    bool Prepare(const State& s, bool first);
     bool LeavesDepthBytes(const State& s) const;
     void DrawRange(size_t first, size_t end, bool exports, const DrawFinish& finish);
     void RecordLane(size_t lane, size_t first, size_t end, const DrawFinish& finish);
@@ -723,6 +725,7 @@ private:
     uint32_t max_size_ = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 
     RenderHooks* hooks_ = nullptr;
+    RenderHooks* draw_hooks_ = nullptr;  // hooks_ when they act on draws
     HookedConstants hooked_constants_;
     std::vector<std::unique_ptr<Pic>> pictures_;  // MakePicture's
     std::deque<Pic> lent_;                        // until the present
@@ -767,7 +770,8 @@ private:
     uint64_t steps_ = 0;  // clears and resolves so far
     std::atomic<bool> depth_drawn_ = false;  // a draw left depth bytes in a colour target (TargetBase::depth_bytes)
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
-    std::unordered_map<uint32_t, Exports> exports_;    // by address
+    std::unordered_map<uint32_t, Exports> exports_;    // by address, drawn to and not in guest memory yet
+    std::vector<Exports> spare_exports_;               // read, for the next streams
     std::unordered_map<const Variant*, ComPtr<ID3D11VertexShader>> vertex_shaders_;
     std::unordered_map<const Variant*, ComPtr<ID3D11PixelShader>> pixel_shaders_;
     std::unordered_map<uint64_t, ComPtr<ID3D11BlendState>> blend_states_;
@@ -783,6 +787,8 @@ private:
     ComPtr<ID3D11DepthStencilState> pass_depth_[2];  // none, then clear_depth's: written always
     std::vector<ComPtr<ID3D11Query>> queries_ = std::vector<ComPtr<ID3D11Query>>(kQuerySlots);
     std::vector<uint8_t> open_ = std::vector<uint8_t>(kQuerySlots);
+    std::vector<uint8_t> running_ = std::vector<uint8_t>(kQuerySlots);  // from the first of the title's draws
+    std::vector<float> per_title_ = std::vector<float>(kQuerySlots, 1.0f);  // host samples for each of its own
     std::vector<uint64_t> ended_ = std::vector<uint64_t>(kQuerySlots);  // steps_ at each query's end
     uint32_t open_queries_ = 0;
 
@@ -827,12 +833,13 @@ private:
         ComPtr<ID3D11DeviceContext1> ctx;
         ComPtr<ID3D11CommandList> list;
         LastVariant last_variants[2];
-        // the last draw recorded in share
+        // the last draw recorded in the recipes
         struct {
             const Variant* vs = nullptr;
             const Variant* ps = nullptr;
             RecipeState state;
         } last_recipe;
+        bool exporting = false;  // the draw writes guest memory the title reads back: it waits for its shaders
         FetchLayouts draw_layouts;  // the draw's, kept from draw to draw for its memory
         Binds binds;
         // each stage's last float constant blocks, used again while the blocks its shader reads hold
@@ -863,7 +870,7 @@ private:
     std::vector<std::pair<const State*, const DrawArgs*>> batch_;
     std::vector<StillDraw> batch_still_;
     size_t batch_most_ = SIZE_MAX;  // draws recorded at once, fewer after their uploads outgrew the rings
-    std::unordered_set<uint64_t> recorded_;  // the draws recorded in share, by hash; under recorded_lock_
+    std::unordered_set<uint64_t> recorded_;  // the draws recorded in the recipes, by hash; under recorded_lock_
     std::mutex recorded_lock_;
     std::mutex shared_lock_;  // the maps lanes find shaders, variants, states, samplers and views in
     // the last draw's target registers and targets, and each slot's binding and fetch, readied for the batch
@@ -932,6 +939,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     if (hooks_) {
         hooks_->Settings();
         hooks_->Reset(*this);
+        if (hooks_->OnDraws()) draw_hooks_ = hooks_;
     }
     LOGR("D3D11: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
@@ -1201,6 +1209,7 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     }
     // a grown target keeps what was drawn
     if (old.tex && t.samples == 1 && old.fmt == t.fmt && old.scale == t.scale) {
+        t.gamma = old.gamma;
         D3D11_BOX box{0, 0, 0, old.w, old.h, 1};
         C()->CopySubresourceRegion(t.tex.Get(), 0, 0, 0, 0, old.tex.Get(), 0, &box);
     }
@@ -1220,6 +1229,10 @@ void D3D11Backend::MakeTargetViews(Target& t) {
         rv.Format = t.fmt;
         rv.ViewDimension = ms ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
         dev_->CreateRenderTargetView(t.tex.Get(), &rv, &t.rtv);
+        if (t.fmt == DXGI_FORMAT_R8G8B8A8_UNORM && t.surface.format == 0) {
+            rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            dev_->CreateRenderTargetView(t.tex.Get(), &rv, &t.gamma_rtv);
+        }
     }
     t.srv = MakeTargetSrv(t, t.depth ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : ReadFormat(t));
 }
@@ -1262,6 +1275,7 @@ void D3D11Backend::DropTargets() {
 Target* D3D11Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
     Edram sf = ColorSurface(s, i);
     uint32_t width = TargetWidth(s);
+    if (sf.format == kColor8888Gamma) sf.format = 0;  // one target, drawn through a view of either form
     // the integer form of a float target the title made is that target: a title saves a float target by copying
     // its bytes out through the integer form and drawing them back
     if (sf.format == kColor2_10_10_10) {
@@ -1314,7 +1328,7 @@ void D3D11Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
     } else if (flags & kClearColors) {
         t.written = steps_;
         t.depth_bytes = 0;
-        float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
+        float held[4] = {ClearValue(t, color[0]), ClearValue(t, color[1]), ClearValue(t, color[2]), color[3]};
         if (rect) {
             C()->ClearView(t.rtv.Get(), held, rect, 1);
         } else {
@@ -1419,6 +1433,7 @@ Variant* D3D11Backend::EnsureVariant(Shader* s, const ShaderOptions& opt, const 
         last.opt = opt;
         last.layouts = layouts;
     }
+    while (L().exporting && last.variant->building.load(std::memory_order_acquire)) std::this_thread::yield();
     if (last.variant->building.load(std::memory_order_acquire)) return nullptr;
     return last.variant->dxbc.empty() ? nullptr : last.variant;
 }
@@ -1435,13 +1450,13 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt, const Fe
     return v.get();
 }
 
-// every shader share knows is made before the first frame
+// every shader the recipes know is made before the first frame
 void D3D11Backend::LoadShaders() {
     auto start = std::chrono::steady_clock::now();
     auto run = [this](size_t n, const std::function<void(size_t)>& job) { pool_.Run(n, job); };
     Recipes::Set set = Recipes::Shared().Build(ShaderTarget::Dxbc, false, run);
     auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    LOGR("D3D11: %zu shaders from share (%zu compiled) in %lld ms", set.built.size(), set.compiled,
+    LOGR("D3D11: %zu shaders ahead (%zu compiled) in %lld ms", set.built.size(), set.compiled,
          static_cast<long long>(took.count()));
 }
 
@@ -2046,7 +2061,7 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
         t->written = steps_;
         if (!b.rt) b.rt = t;
         b.color[i] = t;
-        rtv[i] = t->rtv.Get();
+        rtv[i] = GammaForm(s, i, *t) ? t->gamma_rtv.Get() : t->rtv.Get();
         count = i + 1;
     }
     ds = grow(ds);
@@ -2344,7 +2359,7 @@ void D3D11Backend::BindFloats(ShaderStage stage, const uint8_t* be, const uint64
 // blend: colour 0's RB_BLENDCONTROL
 void D3D11Backend::BindConstants(const State& s, DrawConstants& c, const Target* rt, uint32_t blend) {
     static const uint64_t kNone[2] = {};
-    const uint8_t* floats = hooks_ ? hooked_constants_.Edit(*hooks_, s, c, rt, blend) : s.consts;
+    const uint8_t* floats = draw_hooks_ ? hooked_constants_.Edit(*draw_hooks_, s, c, rt, blend) : s.consts;
     BindFloats(ShaderStage::Vertex, floats, s.vs->info.constants);
     BindFloats(ShaderStage::Pixel, floats + kConstBytes, s.ps ? s.ps->info.constants : kNone);
     uint32_t flow[sizeof(FlowConstants) / 4];
@@ -2360,9 +2375,9 @@ void D3D11Backend::Unbind() { L().binds = {}; }
 thread_local D3D11Backend::Lane* D3D11Backend::t_lane_ = nullptr;
 
 // on the render thread in draw order, what a batch's lanes only look up: its targets made and cleared, its textures
-// made and up to date
-void D3D11Backend::Prepare(const State& s) {
-    if (!s.vs || !s.consts || !s.fetch) return;
+// made and up to date. False when a target of its changes form first, which only a batch's first draw's can
+bool D3D11Backend::Prepare(const State& s, bool first) {
+    if (!s.vs || !s.consts || !s.fetch) return true;
     static const ShaderInfo kNoPixelShader;
     std::array<uint32_t, 10> regs;
     for (uint32_t i = 0; i < 6; i++) regs[i] = s.Reg(kRbSurfaceInfo + i);
@@ -2373,6 +2388,7 @@ void D3D11Backend::Prepare(const State& s) {
     if (!targets_prepared_ || regs != prepared_regs_) {
         StateKey k;
         Bound bound;
+        if (HoldForms(s, first) && !first) return false;
         if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
         BindTargets(s, s.ps ? s.ps->info : kNoPixelShader, k, bound);
         prepared_regs_ = regs;
@@ -2395,6 +2411,7 @@ void D3D11Backend::Prepare(const State& s) {
             p.half = resolve && resolve->faces == 1 && xenos::ReadsHalfBits(fetch, resolve->format);
         }
     }
+    return true;
 }
 
 // the draw leaves depth bytes in its colour target, once Prepare readied it (DepthBytesDrawn)
@@ -2479,18 +2496,23 @@ void D3D11Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFini
     for (auto& side : prepared_) std::fill(std::begin(side), std::end(side), PreparedSlot{});
     bool exports = false;
     size_t first = 0;
+    auto draw_to = [&](size_t to) {
+        while (first < to) {
+            size_t end = first + std::min(to - first, batch_most_);
+            DrawRange(first, end, exports, finish);
+            first = end;
+        }
+    };
     for (size_t i = 0; i < count; i++) {
         get(i, batch_[i].first, batch_[i].second);
         const State& s = *batch_[i].first;
         exports |= (s.vs && s.vs->info.memexport) || (s.ps && s.ps->info.memexport);
-        Prepare(s);
-        // the draws after one that leaves depth bytes find them put back
-        if (i + 1 < count && !LeavesDepthBytes(s)) continue;
-        while (first <= i) {
-            size_t end = first + std::min(i + 1 - first, batch_most_);
-            DrawRange(first, end, exports, finish);
-            first = end;
+        if (!Prepare(s, i == first)) {
+            draw_to(i);
+            Prepare(s, true);
         }
+        // the draws after one that leaves depth bytes find them put back
+        if (i + 1 == count || LeavesDepthBytes(s)) draw_to(i + 1);
     }
 }
 
@@ -2503,14 +2525,16 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
-    DrawEnd draw_end{hooks_};
+    if (OnRenderThread()) HoldForms(s, true);  // Prepare did a batch's
+    L().exporting = s.vs->info.memexport || (s.ps && s.ps->info.memexport);
+    DrawEnd draw_end{draw_hooks_};
     DrawArgs edited;
-    if (hooks_) {
-        hooks_->BeginDraw(s);
+    if (draw_hooks_) {
+        draw_hooks_->BeginDraw(s);
         edited = given;
-        if (!hooks_->Geometry(s, edited)) return skip("the game's hooks");
+        if (!draw_hooks_->Geometry(s, edited)) return skip("the game's hooks");
     }
-    const DrawArgs& a = hooks_ ? edited : given;
+    const DrawArgs& a = draw_hooks_ ? edited : given;
     ShaderOptions vs_opt;
     std::copy(std::begin(s.link.export_map), std::end(s.link.export_map), vs_opt.export_map);
     ShaderOptions ps_opt;
@@ -2520,7 +2544,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
     FetchAdjust(s, vs_opt, ps_opt);
     PickVariants(s, vs_opt, ps_opt);
-    if (hooks_) {
+    if (draw_hooks_) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);
     }
@@ -2546,7 +2570,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     StateKey k;
     Bound bound;
     if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
-    if (hooks_ && hooks_->Bound(*this, s, TargetsOf(bound)) && !BindTargets(s, ps_info, k, bound)) {
+    if (draw_hooks_ && draw_hooks_->Bound(*this, s, TargetsOf(bound)) && !BindTargets(s, ps_info, k, bound)) {
         return skip("no target written");
     }
     // saving the last target drew passes over what this draw set
@@ -2556,7 +2580,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (a.prim == kPrimPointList || a.both_faces) k.su_mode &= ~3u;
     if (!bound.ds) k.depth_control = 0;
     uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
-    if (hooks_) EditStates(*hooks_, s, k, stencil_ref);
+    if (draw_hooks_) EditStates(*draw_hooks_, s, k, stencil_ref);
     if (!t_lane_) L().still = PlaceStill(a, s.vs->info);
     // the draw's uploads fit before either ring starts over
     Reserve(data_, kDrawData);
@@ -2615,7 +2639,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (Latch(L().binds.raster, raster)) C()->RSSetState(raster);
     float view[4] = {0, 0, std::ceil(bound.w * bound.scale), std::ceil(bound.h * bound.scale)};
     RECT sc = HostRect(GuestScissor(s, bound.w, bound.h), bound.scale);
-    if (hooks_) hooks_->Viewport(s, bound.rt ? *bound.rt : *bound.ds, view, sc);
+    if (draw_hooks_) draw_hooks_->Viewport(s, bound.rt ? *bound.rt : *bound.ds, view, sc);
     D3D11_VIEWPORT vp{view[0], view[1], view[2], view[3], 0, 1};
     if (Latch(L().binds.viewport, vp)) C()->RSSetViewports(1, &vp);
     if (Latch(L().binds.scissor, sc)) C()->RSSetScissorRects(1, &sc);
@@ -2629,6 +2653,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     ComPtr<ID3D11Query> counted;
     D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION, 0};
     if (cap_ && SUCCEEDED(dev_->CreateQuery(&qd, &counted))) C()->Begin(counted.Get());
+    if (open_queries_) RunQueries(bound.ds ? *bound.ds : *bound.rt);
     C()->DrawIndexed(count, 0, 0);
     if (counted) {
         C()->End(counted.Get());
@@ -2672,9 +2697,9 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
             if (!resolve) CapTexture(cap_dir_, t);
         }
     }
-    if (!hooks_) return;
+    if (!draw_hooks_) return;
     last_draw_ = {&s, &ps_opt, bound.rt ? bound.rt : bound.ds, count};
-    hooks_->Drawn(*this, s);
+    draw_hooks_->Drawn(*this, s);
     last_draw_ = {};
 }
 
@@ -2684,8 +2709,18 @@ ID3D11UnorderedAccessView* D3D11Backend::ExportView(const State& s) {
     if (!e.count) return nullptr;
     Exports& x = exports_[e.base];
     D3D11_BUFFER_DESC bd{};
-    if (x.buffer) x.buffer->GetDesc(&bd);
-    if (bd.ByteWidth < e.Bytes()) {
+    auto holds = [&](const Exports& has) {
+        if (has.buffer) has.buffer->GetDesc(&bd);
+        return has.buffer && bd.ByteWidth >= e.Bytes();
+    };
+    if (!x.buffer) {
+        auto fits = std::find_if(spare_exports_.begin(), spare_exports_.end(), holds);
+        if (fits != spare_exports_.end()) {
+            x = std::move(*fits);
+            spare_exports_.erase(fits);
+        }
+    }
+    if (!holds(x)) {
         x = {};
         bd = {};
         bd.ByteWidth = UINT(std::max<size_t>(std::bit_ceil(e.Bytes()), 1 << 16));
@@ -2707,7 +2742,6 @@ ID3D11UnorderedAccessView* D3D11Backend::ExportView(const State& s) {
         C()->ClearUnorderedAccessViewUint(x.view.Get(), unwritten);
     }
     x.stream = e;
-    x.pending = true;
     return x.view.Get();
 }
 
@@ -2719,8 +2753,7 @@ void D3D11Backend::SetExports(ID3D11UnorderedAccessView* view) {
 
 void D3D11Backend::ReadExports(uint32_t) {
     for (auto& [base, x] : exports_) {
-        if (!x.pending) continue;
-        x.pending = false;
+        if (!x.buffer) continue;
         C()->CopyResource(x.staging.Get(), x.buffer.Get());
         D3D11_MAPPED_SUBRESOURCE m{};
         if (FAILED(C()->Map(x.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) continue;
@@ -2729,7 +2762,9 @@ void D3D11Backend::ReadExports(uint32_t) {
         C()->Unmap(x.staging.Get(), 0);
         const UINT unwritten[4] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
         C()->ClearUnorderedAccessViewUint(x.view.Get(), unwritten);
+        spare_exports_.push_back(std::move(x));
     }
+    exports_.clear();
 }
 
 // D3D Clear, within the scissor: a whole target clear also clears the targets its EDRAM range holds
@@ -2751,19 +2786,21 @@ void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], f
                      color[0], color[1], color[2], color[3], z, stencil, r.x1, r.y1, r.x2, r.y2);
         CapState(cap_, s);
     }
-    auto clear = [&](Target* t, uint32_t which) {
+    auto clear = [&](Target* t, uint32_t which, uint32_t i) {
         if (!t) return;
         if (cap_ && !t->depth) CapStep(t);
+        float held[4];
+        HeldColor(s, i, *t, color, held);
         RECT host = HostRect(r, t->scale);
-        ClearTarget(*t, which, color, z, uint8_t(stencil), whole ? nullptr : &host);
-        if (whole) ClearSpan(*t, which, color, z, uint8_t(stencil));
+        ClearTarget(*t, which, held, z, uint8_t(stencil), whole ? nullptr : &host);
+        if (whole) ClearSpan(*t, which, held, z, uint8_t(stencil));
     };
     for (uint32_t i = 0; i < 4; i++) {
-        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i);
+        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i, i);
     }
     if (!(flags & (kClearZ | kClearStencil))) return;
     PutDepth(s);
-    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
+    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil), 0);
 }
 
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
@@ -2807,6 +2844,7 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         dst.soft = from->draws && from->soft_draws == from->draws;
         from->draws = 0;
         from->soft_draws = 0;
+        HoldForm(*from, false);
         if (dst.tex) CopyResolve(*from, dst, r, halved != nullptr);
         if (dst.tex && hooks_) hooks_->Resolved(*this, s, *src, r);
         auto read = cpu_reads_.find(r.dst_base);
@@ -2821,8 +2859,10 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         bool whole = c.x1 <= 0 && c.y1 <= 0 && c.x2 >= int32_t(TargetWidth(s)) && c.y2 >= int32_t(height);
         RECT host = HostRect(c, src->scale);
         uint8_t stencil = uint8_t(r.clear_stencil);
-        ClearTarget(*src, r.clear, r.clear_color, r.clear_z, stencil, whole ? nullptr : &host);
-        if (whole) ClearSpan(*src, r.clear, r.clear_color, r.clear_z, stencil);
+        float held[4];
+        HeldColor(s, r.source < 4 ? r.source : 0, *src, r.clear_color, held);
+        ClearTarget(*src, r.clear, held, r.clear_z, stencil, whole ? nullptr : &host);
+        if (whole) ClearSpan(*src, r.clear, held, r.clear_z, stencil);
     }
 }
 
@@ -3707,7 +3747,16 @@ void D3D11Backend::BeginQuery(uint32_t q) {
     }
     open_queries_ += !open_[q];
     open_[q] = 1;
-    C()->Begin(queries_[q].Get());
+    running_[q] = 0;
+}
+
+// not before the title's draw, as the renderer's own passes would count
+void D3D11Backend::RunQueries(const Target& tested) {
+    for (uint32_t q = 0; q < kQuerySlots; q++) {
+        if (!open_[q]) continue;
+        per_title_[q] = tested.SamplesPerTitle();
+        if (!std::exchange(running_[q], 1)) C()->Begin(queries_[q].Get());
+    }
 }
 
 void D3D11Backend::EndQuery(uint32_t q) {
@@ -3715,6 +3764,7 @@ void D3D11Backend::EndQuery(uint32_t q) {
     if (!open_[q]) return;
     open_[q] = 0;
     open_queries_--;
+    if (!std::exchange(running_[q], 0)) C()->Begin(queries_[q].Get());  // counts none
     C()->End(queries_[q].Get());
     ended_[q] = steps_;
 }
@@ -3726,7 +3776,7 @@ bool D3D11Backend::QueryResult(uint32_t q, uint32_t& samples) {
     if (C()->GetData(queries_[q].Get(), &count, sizeof(count), 0) != S_OK) return false;
     // a title waiting on a query reads the resolves drawn before it next
     LandCpuReads(ended_[q]);
-    samples = uint32_t(std::min<UINT64>(count, UINT32_MAX));
+    samples = TitleSamples(count, per_title_[q]);
     return true;
 }
 

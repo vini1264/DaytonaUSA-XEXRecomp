@@ -75,14 +75,9 @@ static void UnmapSpace(uint8_t* b) {
     }
 }
 
-// physical memory is committed as it is handed out, through the 64 KB window, which shows it at its own address
-static bool CommitPhysical(uint32_t pa, uint32_t size) {
-    return VirtualAlloc(g_base + kPhysical64k + pa, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
-}
-
 static uint8_t* Reserve() {
-    HANDLE ram = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, kPhysicalSize,
-                                    nullptr);
+    // committed whole: the console's GPU reads any physical page, allocated or not
+    HANDLE ram = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kPhysicalSize, nullptr);
     // a fixed base keeps crash dumps comparable between runs
     for (uint64_t hint : {0x100000000ull, 0x200000000ull, 0x300000000ull, 0ull}) {
         void* want = hint ? reinterpret_cast<void*>(hint - kEdge) : nullptr;
@@ -488,14 +483,12 @@ uint32_t AllocPhysical(uint32_t size, uint32_t protect, uint32_t lowest, uint32_
     uint32_t hi = std::min(highest, kPhysicalSize - 1);
     // highest fit first: low memory stays free for requests limited to it
     uint32_t pa = g_physical.Alloc(size, align, lowest, hi, true);
-    // committing again would reset a watched page's protection behind the watch
-    if (pa) Unwatch(VirtualFromPhysical(pa), size);
-    if (!pa || !CommitPhysical(pa, size)) {
+    if (!pa) {
         LOGE("memory: physical allocation of %X bytes failed (%X..%X align %X), %llu KB in use", size, lowest,
              highest, align, (unsigned long long)(g_physical.Used() >> 10));
-        if (pa) g_physical.Free(pa);
         return 0;
     }
+    Unwatch(VirtualFromPhysical(pa), size);
     for (uint32_t p = pa; p < pa + size; p += kPage) g_physical_committed[p >> 12] = 1;
     uint32_t va = WindowAddress(page, pa);
     std::memset(g_base + va, 0, size);
@@ -618,11 +611,13 @@ static void WaitHold(std::unique_lock<std::mutex>& lock, uint32_t page) {
 }
 
 // under g_watch_lock
-static void Open(uint32_t page) {
-    ProtectPages(page, 1, PAGE_READWRITE);
-    g_watched[page] = 0;
-    g_hold[page] = 0;
-    g_page_writes[page].fetch_add(1);
+static void Open(uint32_t page, uint32_t count = 1) {
+    ProtectPages(page, count, PAGE_READWRITE);
+    for (uint32_t p = page; p < page + count; p++) {
+        g_watched[p] = 0;
+        g_hold[p] = 0;
+        g_page_writes[p].fetch_add(1);
+    }
     g_writes.fetch_add(1, std::memory_order_release);
 }
 
@@ -674,11 +669,21 @@ void Unwatch(uint32_t va, uint32_t size) {
     if (!size || !InPhysical(va)) return;
     uint64_t end = std::min<uint64_t>(uint64_t(va) + size, kSpace);
     std::unique_lock<std::mutex> lock(g_watch_lock);
+    uint32_t first = 0;
+    uint32_t count = 0;  // watched pages from first on, opened together
+    auto open = [&] {
+        if (count) Open(first, count);
+        count = 0;
+    };
     for (uint64_t at = va & ~(kPage - 1); at < end; at += kPage) {
         uint32_t page = PhysicalFromVirtual(uint32_t(at)) / kPage;
+        if (page != first + count || g_hold[page]) open();
         if (g_watched[page]) WaitHold(lock, page);
-        if (g_watched[page]) Open(page);
+        if (!g_watched[page]) continue;
+        if (!count) first = page;
+        count++;
     }
+    open();
 }
 
 bool Hold(uint32_t pa, uint32_t size, uint64_t until) {

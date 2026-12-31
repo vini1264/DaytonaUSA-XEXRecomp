@@ -35,13 +35,18 @@ FetchContent_MakeAvailable(tomlplusplus imgui SDL3 ffmpeg vulkan_headers dxc)
 file(GLOB XEX_FFMPEG_DLLS ${ffmpeg_SOURCE_DIR}/bin/avcodec-*.dll ${ffmpeg_SOURCE_DIR}/bin/avutil-*.dll
     ${ffmpeg_SOURCE_DIR}/bin/swresample-*.dll)
 
-# the game functions its sources replace, written only when they change: the generated code depends on them
+# the game functions its sources replace and the console functions the SDK has, written only when they change: the
+# generated code and the list of missing ones depend on them
 set(XEX_OVERRIDES ${CMAKE_BINARY_DIR}/overrides.txt)
 add_custom_target(xex_overrides
-    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -DOUT=${XEX_OVERRIDES}
-            -P ${XEX_SDK_DIR}/cmake/Overrides.cmake
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -DRUNTIME=${XEX_SDK_DIR}/runtime
+            -DOUT=${XEX_OVERRIDES} -P ${XEX_SDK_DIR}/cmake/Overrides.cmake
     BYPRODUCTS ${XEX_OVERRIDES}
     VERBATIM)
+
+# the console functions and title update addresses each image lacks, as xex_recomp lists them
+set(XEX_MISSING_DIR ${CMAKE_BINARY_DIR}/missing)
+file(MAKE_DIRECTORY ${XEX_MISSING_DIR})
 
 # code the game reached that xex_recomp had missed, left beside the executable by the last run: config keeps it
 if(EXISTS ${CMAKE_BINARY_DIR}/missed.txt)
@@ -89,24 +94,29 @@ target_compile_definitions(xex_recomp PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xex_recomp PRIVATE tomlplusplus::tomlplusplus)
 
 # XDK signature scanner that writes a new title's config
-add_executable(xex_symbols ${XEX_SDK_DIR}/tools/symbols/main.cpp ${XEX_SDK_DIR}/runtime/xex/xex.cpp
-    ${XEX_SDK_DIR}/runtime/xex/lzx.cpp ${XEX_SDK_DIR}/runtime/xex/package.cpp)
+add_executable(xex_symbols ${XEX_SDK_DIR}/tools/symbols/main.cpp ${XEX_SDK_DIR}/tools/symbols/shader_search.cpp
+    ${XEX_SDK_DIR}/runtime/xex/xex.cpp ${XEX_SDK_DIR}/runtime/xex/lzx.cpp ${XEX_SDK_DIR}/runtime/xex/package.cpp
+    ${XEX_SDK_DIR}/runtime/core/gzip.cpp ${XEX_SDK_DIR}/runtime/core/lzma.cpp
+    ${XEX_SDK_DIR}/runtime/kernel/crypto.cpp)
 target_include_directories(xex_symbols PRIVATE ${XEX_SDK_DIR}/runtime)
 target_compile_definitions(xex_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xex_symbols PRIVATE tomlplusplus::tomlplusplus)
 
-# The target `symbols`: scans <xex> in assets and writes the config, or adds what it lacks. Runs again when the scanner,
-# the SDK's xdk folders or the config change.
+# The target `symbols`: scans <xex> in assets and writes the config, or adds what it lacks, the title updates in assets
+# (TU_*) too. Runs again when the scanner, the SDK's xdk folders, the title updates or the config change.
 function(add_xex_scan xex config)
     set(path ${CMAKE_CURRENT_SOURCE_DIR}/config/${config})
     set(stamp ${CMAKE_BINARY_DIR}/${config}.scanned)
-    file(GLOB sets CONFIGURE_DEPENDS ${XEX_SDK_DIR}/xdk/*/*.toml)
+    file(GLOB sets CONFIGURE_DEPENDS ${XEX_SDK_DIR}/xdk/*/*.toml ${CMAKE_CURRENT_SOURCE_DIR}/config/updates.txt)
+    # in the command, so a new one runs it again whatever its date
+    file(GLOB updates CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/TU_*)
+    list(TRANSFORM updates PREPEND "--update;")
     if(EXISTS ${path})
         list(APPEND sets ${path})
     endif()
     add_custom_command(
         OUTPUT ${stamp}
-        COMMAND xex_symbols ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${XEX_SDK_DIR}/xdk --out ${path}
+        COMMAND xex_symbols ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${XEX_SDK_DIR}/xdk --out ${path} ${updates}
         COMMAND ${CMAKE_COMMAND} -E touch ${stamp}
         DEPENDS xex_symbols ${sets}
         COMMENT "Scanning ${xex}"
@@ -126,8 +136,9 @@ set(XEX_IMGUI_SOURCES
 
 file(GLOB XEX_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XEX_SDK_DIR}/runtime/*/*.cpp)
 # a library for what only some games use, the rest never link it
-list(FILTER XEX_RUNTIME_SOURCES EXCLUDE REGEX "/app/panel\\.cpp$")
-add_library(xex_optional STATIC ${XEX_SDK_DIR}/runtime/app/panel.cpp)
+list(FILTER XEX_RUNTIME_SOURCES EXCLUDE REGEX "/app/(panel|keys_page|achievement_sound)\\.cpp$")
+add_library(xex_optional STATIC ${XEX_SDK_DIR}/runtime/app/panel.cpp ${XEX_SDK_DIR}/runtime/app/keys_page.cpp
+    ${XEX_SDK_DIR}/runtime/app/achievement_sound.cpp)
 target_include_directories(xex_optional PRIVATE ${XEX_SDK_DIR}/runtime)
 target_include_directories(xex_optional SYSTEM PRIVATE ${imgui_SOURCE_DIR})
 target_compile_options(xex_optional PRIVATE -fno-strict-aliasing)
@@ -190,6 +201,18 @@ function(xex_config_value out config key)
     set(${out} "${value}" PARENT_SCOPE)
 endfunction()
 
+# The names in a list of a config's [xex] table, empty when it has none.
+function(xex_config_list out config key)
+    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} text)
+    string(REGEX REPLACE "#[^\n]*" "" text "${text}")
+    set(names)
+    if(text MATCHES "\n${key} *= *\\[([^]]*)\\]")
+        string(REGEX MATCHALL "\"[^\"]+\"" names "${CMAKE_MATCH_1}")
+        string(REPLACE "\"" "" names "${names}")
+    endif()
+    set(${out} "${names}" PARENT_SCOPE)
+endfunction()
+
 # The folder a config's [xex] path keeps the game in: assets, or another when one repository holds two games.
 function(xex_assets_dir out config)
     set(dir assets)
@@ -223,19 +246,13 @@ endfunction()
 # The title's own DLLs, [xex] modules in config/<config>: assets/<path> to modules/<name>.dll beside the executable,
 # in module_partitions files. One the assets lack is left out, so a build can carry some levels alone.
 function(add_xex_modules target config game_dir)
-    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} text)
-    string(REGEX REPLACE "#[^\n]*" "" text "${text}")
-    if(NOT text MATCHES "\nmodules *= *\\[([^]]*)\\]")
-        return()
-    endif()
-    string(REGEX MATCHALL "\"[^\"]+\"" paths "${CMAKE_MATCH_1}")
-    set(partitions 16)
-    if(text MATCHES "\nmodule_partitions *= *([0-9]+)")
-        set(partitions ${CMAKE_MATCH_1})
+    xex_config_list(paths ${config} modules)
+    xex_config_value(partitions ${config} module_partitions)
+    if(NOT partitions)
+        set(partitions 16)
     endif()
     xex_assets_dir(assets ${config})
     foreach(path ${paths})
-        string(REPLACE "\"" "" path ${path})
         set(dll ${assets}/${path})
         if(NOT EXISTS ${dll})
             message(WARNING "${dll} is missing, its code is not built")
@@ -244,12 +261,13 @@ function(add_xex_modules target config game_dir)
         get_filename_component(name ${path} NAME_WE)
         set(gen ${CMAKE_CURRENT_SOURCE_DIR}/generated/${game_dir}/modules/${name})
         xex_gen_sources(sources ${gen} ${partitions})
+        set(missing ${XEX_MISSING_DIR}/${target}_${name}.txt)
         add_custom_command(
             OUTPUT ${gen}/codegen.stamp
-            BYPRODUCTS ${sources} ${gen}/ppc_recomp_shared.h ${gen}/exports.def ${gen}/imports.def
-            COMMAND xex_recomp config/${config} ${dll} ${gen} --module --xdk ${XEX_SDK_DIR}/xdk
+            BYPRODUCTS ${sources} ${gen}/ppc_recomp_shared.h ${gen}/exports.def ${gen}/imports.def ${missing}
+            COMMAND xex_recomp config/${config} ${dll} ${gen} --module --xdk ${XEX_SDK_DIR}/xdk --missing ${missing}
             COMMAND ${CMAKE_COMMAND} -E touch ${gen}/codegen.stamp
-            DEPENDS xex_recomp ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${dll}
+            DEPENDS xex_recomp ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${dll} ${XEX_OVERRIDES}
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             COMMENT "Recompiling ${path}"
             VERBATIM)
@@ -259,7 +277,69 @@ function(add_xex_modules target config game_dir)
         set_target_properties(${target}_${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules)
         add_custom_command(TARGET ${target}_${name} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:${target}_${name}>/${name}_built.txt)
+        set_property(TARGET ${target} APPEND PROPERTY XEX_MISSING ${missing})
+        add_dependencies(missing_${target} ${target}_${name})
     endforeach()
+endfunction()
+
+# The game's shaders to generated/<game>/shader_cache.cpp, part of the executable: those in the xex and in the config's
+# [xex] shader_files, drawn as config/pipelines.txt says, and those the game compiled itself on this PC's last runs
+function(add_xex_shaders target config xex xex_file update_file)
+    set(tool xex_shaders)
+    if(TARGET ${tool})
+        set(tool xex_shaders_${target})  # the generated headers are the image's
+    endif()
+    file(GLOB sources CONFIGURE_DEPENDS ${XEX_SDK_DIR}/tools/shaders/*.cpp ${XEX_SDK_DIR}/runtime/xex/*.cpp)
+    set(runtime ${XEX_SDK_DIR}/runtime)
+    add_executable(${tool} ${sources} ${runtime}/gpu/shaders.cpp ${runtime}/gpu/xenos_format.cpp
+        ${runtime}/gpu/compiler.cpp ${runtime}/gpu/recipes.cpp ${runtime}/gpu/recipe_text.cpp
+        ${runtime}/gpu/embedded.cpp ${runtime}/xdk/shader_files.cpp ${runtime}/core/gzip.cpp ${runtime}/core/lzma.cpp
+        ${runtime}/kernel/crypto.cpp)
+    add_dependencies(${tool} recompile_${target})
+    target_include_directories(${tool} PRIVATE ${runtime} ${GEN})
+    target_compile_options(${tool} PRIVATE -fno-strict-aliasing)
+    target_compile_definitions(${tool} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(${tool} PRIVATE tomlplusplus::tomlplusplus d3dcompiler ole32)
+    add_custom_command(TARGET ${tool} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XEX_DXC_DIR}/dxcompiler.dll ${XEX_DXC_DIR}/dxil.dll
+                $<TARGET_FILE_DIR:${tool}>)
+
+    xex_assets_dir(assets ${config})
+    set(files ${update_file})
+    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} text)
+    string(REGEX REPLACE "#[^\n]*" "" text "${text}")
+    if(text MATCHES "\nshader_files *= *\\[([^]]*)\\]")
+        string(REGEX MATCHALL "\"[^\"]+\"" paths "${CMAKE_MATCH_1}")
+        foreach(path ${paths})
+            string(REPLACE "\"" "" path ${path})
+            list(APPEND files ${assets}/${path})
+        endforeach()
+    endif()
+    set(pipelines ${CMAKE_CURRENT_SOURCE_DIR}/config/pipelines.txt)
+    set(microcode ${CMAKE_BINARY_DIR}/cache/microcode_all.bin)
+    set(depends)
+    foreach(file ${files} ${pipelines} ${microcode})
+        if(EXISTS ${file})
+            list(APPEND depends ${file})
+        endif()
+    endforeach()
+    set(update_arg)
+    if(update_file)
+        set(update_arg --update ${update_file})
+    endif()
+    # its folder keeps what is compiled, so later builds only do what changed
+    add_custom_command(
+        OUTPUT ${GEN}/shader_cache.stamp
+        BYPRODUCTS ${GEN}/shader_cache.cpp
+        COMMAND ${tool} --config ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} --assets ${assets} --xex ${assets}/${xex}
+                ${update_arg} --pipelines ${pipelines} --microcode ${microcode}
+                --folder ${CMAKE_BINARY_DIR}/shaders_${target} --out ${GEN}/shader_cache.cpp
+        COMMAND ${CMAKE_COMMAND} -E touch ${GEN}/shader_cache.stamp
+        DEPENDS ${tool} ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${xex_file} ${depends}
+        COMMENT "Building the game's shaders, some minutes the first time"
+        USES_TERMINAL VERBATIM)
+    add_custom_target(shaders_${target} DEPENDS ${GEN}/shader_cache.stamp)
+    set_source_files_properties(${GEN}/shader_cache.cpp PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-O0;-g0")
 endfunction()
 
 # One executable per recompiled image: the SDK runtime, XEX_HOST_SOURCES shared by every image of the game, and
@@ -281,6 +361,7 @@ function(add_xex_image target xex config partitions game_dir)
     endif()
     xex_source_file(xex_file ${assets} ${xex})
     xex_gen_sources(GEN_SOURCES ${GEN} ${partitions})
+    set(missing ${XEX_MISSING_DIR}/${target}.txt)
     file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml
          ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt ${XEX_SDK_DIR}/xdk/*/*.toml)
     get_filename_component(config_name ${config} NAME_WE)
@@ -288,8 +369,8 @@ function(add_xex_image target xex config partitions game_dir)
         OUTPUT ${GEN}/codegen.stamp
         BYPRODUCTS ${GEN_SOURCES} ${GEN}/host_bodies.cpp ${GEN}/ppc_recomp_shared.h ${GEN}/image_symbols.h
                    ${GEN}/hook_exports.h ${GEN}/exports.def ${GEN}/imports.def ${GEN}/code.lib ${GEN}/overrides.txt
-                   ${GEN}/stubs.txt ${GEN}/image_sha1.cpp
-        COMMAND xex_recomp config/${config} --xdk ${XEX_SDK_DIR}/xdk ${update_arg}
+                   ${GEN}/stubs.txt ${GEN}/image_sha1.cpp ${missing}
+        COMMAND xex_recomp config/${config} --xdk ${XEX_SDK_DIR}/xdk ${update_arg} --missing ${missing}
         # the executable's own recompile has no src to find overrides in
         COMMAND ${CMAKE_COMMAND} -E make_directory ${XEX_COMPILER_DIR}/config
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GEN}/overrides.txt
@@ -306,9 +387,10 @@ function(add_xex_image target xex config partitions game_dir)
     file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${game_dir}/*.cpp)
     # the recompiled bodies the executable calls, through the DLL's PPCBodies, and the SHA-1 of the xex they came from
     set_source_files_properties(${GEN}/host_bodies.cpp ${GEN}/image_sha1.cpp PROPERTIES GENERATED TRUE)
+    add_xex_shaders(${target} ${config} ${xex} "${xex_file}" "${update_file}")
     add_executable(${target} WIN32 ${XEX_RUNTIME_SOURCES} ${XEX_HOST_SOURCES} ${GAME_SOURCES} ${XEX_IMGUI_SOURCES}
-        ${GEN}/image_sha1.cpp ${GEN}/host_bodies.cpp)
-    add_dependencies(${target} recompile_${target} compiler_files)
+        ${GEN}/image_sha1.cpp ${GEN}/host_bodies.cpp ${GEN}/shader_cache.cpp)
+    add_dependencies(${target} recompile_${target} shaders_${target} compiler_files)
     # the import library of what the executable exports to its DLL goes to the compiler folder
     set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON ARCHIVE_OUTPUT_DIRECTORY ${XEX_COMPILER_DIR})
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XEX_SDK_DIR}/runtime ${GEN})
@@ -333,5 +415,12 @@ function(add_xex_image target xex config partitions game_dir)
     # a stamp from an earlier build on the executable's first start would outrank this DLL
     add_custom_command(TARGET ${target}_code POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:${target}_code>/${target}_built.txt)
+    # shown last in every build, as the compile scrolls xex_recomp's own print away
+    set_property(TARGET ${target} PROPERTY XEX_MISSING ${missing})
+    add_custom_target(missing_${target} ALL
+        COMMAND ${CMAKE_COMMAND} -E cat $<TARGET_PROPERTY:${target},XEX_MISSING>
+        COMMENT "What ${target} still needs, if anything (kept in ${XEX_MISSING_DIR}):"
+        COMMAND_EXPAND_LISTS VERBATIM)
+    add_dependencies(missing_${target} ${target}_code)
     add_xex_modules(${target} ${config} ${game_dir})
 endfunction()

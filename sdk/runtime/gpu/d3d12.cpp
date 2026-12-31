@@ -127,6 +127,7 @@ constexpr DXGI_FORMAT kHdr10Format = DXGI_FORMAT_R10G10B10A2_UNORM;
 constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;  // the frame before HDR10 encodes it
 constexpr uint32_t kOutRtv = kNullRtv + 1;  // HDR10's frame and overlay targets
 constexpr uint32_t kOutTargets = 2;
+constexpr uint32_t kGammaRtv = kOutRtv + kOutTargets;  // the gamma view of the 8888 target in each of the first slots
 
 enum : uint32_t {
     kRootVsConsts,
@@ -435,7 +436,6 @@ struct Exports {
     ExportStream stream;
     ComPtr<ID3D12Resource> buffer;
     uint8_t* map = nullptr;
-    bool pending = false;  // drawn to since its elements went to guest memory
 };
 
 // everything a pipeline depends on beyond the root signature
@@ -457,7 +457,7 @@ struct PipelineKey {
     uint32_t unused = 0;  // no padding: the key is hashed and compared as bytes
 };
 
-// cache/pipelines.bin: the header, then per pipeline its key's hash and the driver's blob; what to make is share's
+// cache/pipelines.bin: the header, then per pipeline its key's hash and the driver's blob; what to make is the recipes'
 constexpr uint32_t kPipelineCacheMagic = 0x35505358;
 struct PipelineRecord {
     uint64_t key = 0;
@@ -474,6 +474,18 @@ struct BuiltPipeline {
     D3D12_CACHED_PIPELINE_STATE blob{};  // the driver's from an earlier run
 };
 
+// the listed pipelines at a render scale and MSAA just picked, made on the build threads while the old ones still draw
+struct PipelinesAhead {
+    float scale = 1;
+    uint32_t msaa_set = 0;
+    uint32_t msaa = 1;
+    Recipes::Set set;  // the shaders making points into
+    std::vector<char> file;  // and the blobs
+    std::vector<BuiltPipeline> making;
+    std::atomic<size_t> left{0};
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> done{false};
+};
 
 struct UploadChunk {
     ComPtr<ID3D12Resource> res;
@@ -649,6 +661,7 @@ size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
 struct Query {
     uint64_t fence = 0;  // submission the result is resolved in, 0 while recording
     bool open = false;
+    bool running = false;  // from the first of the title's draws, not the renderer's own that come before it
     float per_title = 1;  // host samples counted for each of the title's
     uint64_t counted = 0;  // of the parts before the last submit
 };
@@ -930,7 +943,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override;
     void Adopt(Shader& s, const std::string& hlsl) override;
     void Draw(const State& s, const DrawArgs& a) override;
-    bool BatchesDraws() const override { return !hooks_ && !cap_ && !open_queries_; }
+    bool BatchesDraws() const override { return !draw_hooks_ && !cap_ && !open_queries_; }
     void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override;
@@ -975,8 +988,14 @@ private:
     bool CreateRootSignature();
     void CreateFrames();
     void LoadPipelines();
+    std::vector<BuiltPipeline> ListPipelines(
+        const Recipes::Set& set, const std::unordered_map<uint64_t, D3D12_CACHED_PIPELINE_STATE>& blobs, float scale,
+        uint32_t msaa);
+    bool MakeFromBlob(BuiltPipeline& b) const;
+    void PrepareAhead(float scale, uint32_t msaa_set);
+    void ApplySettings();
     void StorePipeline(const PipelineKey& k, ID3D12PipelineState* pso);
-    PipelineKey KeyOf(const RecipeState& r) const;
+    static PipelineKey KeyOf(const RecipeState& r, float scale, uint32_t msaa);
 
     Frame& CurrentFrame() { return frames_[frame_ % kFrames]; }
     void Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES want);
@@ -987,6 +1006,7 @@ private:
     void Begin();
     void Submit(bool wait);
     void Kick();
+    void RunQueries(const Target& tested);
     void StopQuery(uint32_t q);
     bool ReadQuery(uint32_t q, uint64_t& count);
     void PauseQueries();
@@ -1012,6 +1032,7 @@ private:
                                        const D3D12_CLEAR_VALUE* clear);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
+    TargetBase* DrawnTarget(const State& s, uint32_t i) override { return ColorTarget(s, i, TargetHeight(s)); }
     Target* DepthTarget(const State& s, uint32_t height);
     uint32_t SpanTiles(const Target& t) const;
     void ClearTarget(Target& t, uint32_t flags, const float color[4], float z, uint8_t stencil, const D3D12_RECT* rects,
@@ -1024,7 +1045,7 @@ private:
     Variant* FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts);
     void Build(Variant& v, std::string hlsl, const wchar_t* profile);
     struct Bound;
-    // s and bound: the title's draw, recorded in share when its pipeline is new; null for the host's own
+    // s and bound: the title's draw, a recipe when its pipeline is new; null for the host's own
     ID3D12PipelineState* EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps,
                                         const State* s = nullptr, const Bound* bound = nullptr);
     ID3D12PipelineState* FindPipeline(const PipelineKey& k, const Variant& vs, const Variant* ps, const State* s,
@@ -1033,7 +1054,7 @@ private:
                              const Variant* ps);
     ComPtr<ID3D12PipelineState> MakePipeline(const BuiltPipeline& b) const;
     void TakeBuilt();
-    bool Async() const { return app::Get().async_shaders && !cap_; }
+    bool Async() const { return app::Get().async_shaders && !cap_ && !L().exporting; }
     void FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
     Target* DrawnAs1x(const Target& src);
     bool PutsDepthBytes(const State& s);
@@ -1214,6 +1235,7 @@ private:
     uint32_t msaa_ = 1;      // host samples of the title's multisampled targets
     uint32_t msaa_set_ = 0;  // app::Settings::msaa they came from
     RenderHooks* hooks_ = nullptr;
+    RenderHooks* draw_hooks_ = nullptr;  // hooks_ when they act on draws
     HookedConstants hooked_constants_;
     std::vector<std::unique_ptr<Pic>> pictures_;  // MakePicture's
     std::deque<Pic> lent_;                        // until the present
@@ -1250,8 +1272,9 @@ private:
     uint64_t steps_ = 0;  // clears and resolves so far
     std::atomic<bool> depth_drawn_ = false;  // a draw left depth bytes in a colour target (TargetBase::depth_bytes)
     std::mutex exports_lock_;  // the next two, as lanes draw side by side
-    std::unordered_map<uint32_t, Exports> exports_;  // by address
+    std::unordered_map<uint32_t, Exports> exports_;  // by address, drawn to and not in guest memory yet
     std::vector<ComPtr<ID3D12Resource>> outgrown_exports_;
+    std::vector<Exports> spare_exports_;  // read, for the next streams
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pass_pipelines_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> resolve_pipelines_;
@@ -1301,6 +1324,7 @@ private:
     std::vector<BuiltPipeline> built_;
     std::mutex built_lock_;
     std::atomic<bool> built_ready_{false};
+    std::shared_ptr<PipelinesAhead> ahead_;  // null when the settings are the ones drawn with
 
     // what the last draw set on the command list, set again only where a draw differs; Unbind forgets it
     struct Binds {
@@ -1375,6 +1399,7 @@ private:
             FetchLayouts layouts;
             Variant* variant = nullptr;
         } variants[2];
+        bool exporting = false;  // the draw writes guest memory the title reads back: it waits for its shaders
         FetchLayouts draw_layouts;  // the draw's, kept from draw to draw for its memory
         uint32_t draw_samplers[2][kPsTextures] = {};  // BindViews' sampler slots, vertex then pixel
         ResolveShift draw_resolves[2];  // BindViews' resolves, vertex then pixel
@@ -1409,7 +1434,7 @@ private:
     UploadChunks& LaneRing() const { return L().rings[frame_ % kFrames]; }
     void Rebind();
     void RecycleLanes();
-    void Prepare(const State& s);
+    bool Prepare(const State& s, bool first);
     void PrepareTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots);
     void RecordLane(Lane& lane, size_t base, size_t first, size_t end, const DrawFinish& finish);
     size_t DrawOnLanes(size_t first, size_t left, const DrawSource& get, const DrawFinish& finish);
@@ -1435,6 +1460,7 @@ D3D12Backend::~D3D12Backend() {
         // a build job using this renderer finishes first
         std::unique_lock lock(g_d3d12_lock);
         if (g_d3d12 == this) g_d3d12 = nullptr;
+        if (ahead_) ahead_->cancel = true;
     }
     if (started_) {
         Submit(true);
@@ -1461,6 +1487,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     if (hooks_) {
         hooks_->Settings();
         hooks_->Reset(*this);
+        if (hooks_->OnDraws()) draw_hooks_ = hooks_;
     }
     LOGR("D3D12: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
@@ -1553,7 +1580,7 @@ void D3D12Backend::CreateHeaps() {
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
         for (uint32_t i = 0; i < kSamplerCount; i++) dev_->CreateSampler(&fill, {cpu.ptr + SIZE_T(i) * sampler_inc_});
     }
-    rtv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kOutRtv + kOutTargets, false, rtv_heap_);
+    rtv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kGammaRtv + kRtvCount, false, rtv_heap_);
     dsv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvCount, false, dsv_heap_);
     make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true, ui_heap_);
     make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPsTextures + kFrames, false, copy_heap_);
@@ -1685,15 +1712,51 @@ std::unordered_map<uint64_t, D3D12_CACHED_PIPELINE_STATE> ParseBlobs(const std::
     return blobs;
 }
 
-// every pipeline share knows is made before the first frame, so none is made mid game; the driver's blobs from
+// those of set not made yet, pointing into it and into the blobs' file; any thread
+std::vector<BuiltPipeline> D3D12Backend::ListPipelines(
+    const Recipes::Set& set, const std::unordered_map<uint64_t, D3D12_CACHED_PIPELINE_STATE>& blobs, float scale,
+    uint32_t msaa) {
+    std::vector<BuiltPipeline> making;
+    std::unordered_set<uint64_t> seen;
+    for (size_t i = 0; i < set.recipes.size(); i++) {
+        const std::vector<uint8_t>& vs = set.built[set.uses[i].vs].code;
+        const std::vector<uint8_t>* ps = set.recipes[i].ps ? &set.built[set.uses[i].ps].code : nullptr;
+        if (vs.empty() || (ps && ps->empty())) continue;
+        PipelineKey k = KeyOf(set.recipes[i].state, scale, msaa);
+        k.vs = Hash64(vs.data(), vs.size());
+        k.ps = ps ? Hash64(ps->data(), ps->size()) : 0;
+        uint64_t key = Hash64(&k, sizeof(k));
+        if (!seen.insert(key).second) continue;
+        BuiltPipeline b{k, {vs.data(), vs.size()}};
+        if (ps) b.ps = {ps->data(), ps->size()};
+        if (auto blob = blobs.find(key); blob != blobs.end()) b.blob = blob->second;
+        making.push_back(b);
+    }
+    std::lock_guard shared(shared_lock_);
+    std::erase_if(making, [&](const BuiltPipeline& b) { return pipelines_.contains(Hash64(&b.key, sizeof(b.key))); });
+    return making;
+}
+
+// false without a blob or when the driver refuses it, which drops it; any thread
+bool D3D12Backend::MakeFromBlob(BuiltPipeline& b) const {
+    if (!b.blob.CachedBlobSizeInBytes) return false;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+    FillPipelineDesc(b.key, d);
+    d.VS = b.vs;
+    d.PS = b.ps;
+    d.CachedPSO = b.blob;
+    if (SUCCEEDED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&b.pso)))) return true;
+    b.blob = {};
+    return false;
+}
+
+// every pipeline the recipes know is made before the first frame, so none is made mid game; the driver's blobs from
 // earlier runs make that quick, and a driver change drops them
 void D3D12Backend::LoadPipelines() {
     auto start = std::chrono::steady_clock::now();
     auto run = [this](size_t n, const std::function<void(size_t)>& job) { pool_.Run(n, job); };
     Recipes::Set set = Recipes::Shared().Build(ShaderTarget::Dxil, barycentrics_, run);
-    std::lock_guard shared(shared_lock_);
     std::unique_lock cache_lock(pipeline_cache_lock_);
-    pipeline_cache_.close();
     std::filesystem::path path = PipelineCachePath();
     std::vector<char> file = ReadWhole(path);
     const uint32_t header[2] = {kPipelineCacheMagic, sizeof(PipelineRecord)};
@@ -1702,35 +1765,13 @@ void D3D12Backend::LoadPipelines() {
     std::unordered_map<uint64_t, D3D12_CACHED_PIPELINE_STATE> blobs;
     if (known) blobs = ParseBlobs(file, at);
 
-    std::vector<BuiltPipeline> making;
-    std::unordered_set<uint64_t> seen;
-    for (size_t i = 0; i < set.recipes.size(); i++) {
-        const std::vector<uint8_t>& vs = set.built[set.uses[i].vs].code;
-        const std::vector<uint8_t>* ps = set.recipes[i].ps ? &set.built[set.uses[i].ps].code : nullptr;
-        if (vs.empty() || (ps && ps->empty())) continue;
-        PipelineKey k = KeyOf(set.recipes[i].state);
-        k.vs = Hash64(vs.data(), vs.size());
-        k.ps = ps ? Hash64(ps->data(), ps->size()) : 0;
-        uint64_t key = Hash64(&k, sizeof(k));
-        if (pipelines_.contains(key) || !seen.insert(key).second) continue;
-        BuiltPipeline b{k, {vs.data(), vs.size()}};
-        if (ps) b.ps = {ps->data(), ps->size()};
-        if (auto blob = blobs.find(key); blob != blobs.end()) b.blob = blob->second;
-        making.push_back(b);
-    }
+    std::vector<BuiltPipeline> making = ListPipelines(set, blobs, scale_, msaa_);
     std::atomic<bool> stale = false;
     pool_.Run(making.size(), [&](size_t i) {
         BuiltPipeline& b = making[i];
-        if (b.blob.CachedBlobSizeInBytes) {
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-            FillPipelineDesc(b.key, d);
-            d.VS = b.vs;
-            d.PS = b.ps;
-            d.CachedPSO = b.blob;
-            if (SUCCEEDED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&b.pso)))) return;
-            stale = true;
-            b.blob = {};
-        }
+        bool had_blob = b.blob.CachedBlobSizeInBytes != 0;
+        if (MakeFromBlob(b)) return;
+        if (had_blob) stale = true;
         b.pso = MakePipeline(b);
     });
 
@@ -1749,8 +1790,87 @@ void D3D12Backend::LoadPipelines() {
         count++;
     }
     auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    LOGR("D3D12: %zu shaders from share (%zu compiled), %zu pipelines made in %lld ms%s", set.built.size(),
+    LOGR("D3D12: %zu shaders ahead (%zu compiled), %zu pipelines made in %lld ms%s", set.built.size(),
          set.compiled, count, static_cast<long long>(took.count()), stale ? ", driver changed" : "");
+}
+
+// the listed pipelines for a new render scale or MSAA, on the build threads so no frame waits for them
+void D3D12Backend::PrepareAhead(float scale, uint32_t msaa_set) {
+    if (ahead_) ahead_->cancel = true;
+    ahead_ = std::make_shared<PipelinesAhead>();
+    ahead_->scale = scale;
+    ahead_->msaa_set = msaa_set;
+    ahead_->msaa = Samples(msaa_set);
+    auto make = [this, a = ahead_](size_t i) {
+        std::shared_lock lock(g_d3d12_lock);
+        if (a->cancel || g_d3d12 != this) return;
+        BuiltPipeline& b = a->making[i];
+        if (!MakeFromBlob(b)) {
+            b.pso = MakePipeline(b);
+            if (b.pso) StorePipeline(b.key, b.pso.Get());
+        }
+        if (b.pso) {
+            std::lock_guard built(built_lock_);
+            built_.push_back(std::move(b));
+            built_ready_.store(true, std::memory_order_release);
+        }
+        if (--a->left == 0) a->done = true;
+    };
+    Post([this, a = ahead_, make, barycentrics = barycentrics_] {
+        auto run = [](size_t n, const std::function<void(size_t)>& job) {
+            for (size_t i = 0; i < n; i++) job(i);
+        };
+        a->set = Recipes::Shared().Build(ShaderTarget::Dxil, barycentrics, run);
+        std::shared_lock lock(g_d3d12_lock);
+        if (a->cancel || g_d3d12 != this) return;
+        {
+            std::lock_guard cache_lock(pipeline_cache_lock_);
+            a->file = ReadWhole(PipelineCachePath());
+        }
+        const uint32_t header[2] = {kPipelineCacheMagic, sizeof(PipelineRecord)};
+        size_t at = sizeof(header);
+        std::unordered_map<uint64_t, D3D12_CACHED_PIPELINE_STATE> blobs;
+        if (a->file.size() >= at && !std::memcmp(a->file.data(), header, at)) blobs = ParseBlobs(a->file, at);
+        a->making = ListPipelines(a->set, blobs, a->scale, a->msaa);
+        a->left = a->making.size();
+        if (a->making.empty()) a->done = true;
+        for (size_t i = 0; i < a->making.size(); i++) Post([make, i] { make(i); }, true);
+    }, true);
+}
+
+// a render scale or MSAA setting changed: every target made again, once its pipelines are ready
+void D3D12Backend::ApplySettings() {
+    const float scale = app::RenderScale(guest_h_);
+    const uint32_t msaa = app::Get().msaa;
+    bool remade = false;
+    if (scale == scale_ && msaa == msaa_set_) {
+        if (ahead_) ahead_->cancel = true;
+        ahead_.reset();
+    } else {
+        if (!ahead_ || ahead_->scale != scale || ahead_->msaa_set != msaa) PrepareAhead(scale, msaa);
+        if (ahead_->done) {
+            {
+                std::lock_guard shared(shared_lock_);
+                TakeBuilt();
+            }
+            Submit(true);
+            DropTargets();
+            scale_ = scale;
+            msaa_set_ = msaa;
+            msaa_ = ahead_->msaa;
+            LOGR("D3D12: render scale %.3f, %u samples, %zu pipelines made ahead", scale_, msaa_,
+                 ahead_->making.size());
+            ahead_.reset();
+            remade = true;
+        }
+    }
+    if (!hooks_) return;
+    if (hooks_->Settings()) {
+        Submit(true);
+        DropTargets();
+        remade = true;
+    }
+    if (remade) ResetHooks();
 }
 
 // flushed per pipeline, so an exit or a crash keeps every one before it
@@ -1765,8 +1885,8 @@ void D3D12Backend::StorePipeline(const PipelineKey& k, ID3D12PipelineState* pso)
     pipeline_cache_.flush();
 }
 
-// the key a draw of the recipe gets at the current render scale and MSAA, without its shaders
-PipelineKey D3D12Backend::KeyOf(const RecipeState& r) const {
+// the key a draw of the recipe gets at a render scale and MSAA, without its shaders
+PipelineKey D3D12Backend::KeyOf(const RecipeState& r, float scale, uint32_t msaa) {
     PipelineKey k;
     std::copy(std::begin(r.blend), std::end(r.blend), k.blend);
     k.color_mask = r.color_mask;
@@ -1774,7 +1894,7 @@ PipelineKey D3D12Backend::KeyOf(const RecipeState& r) const {
     k.depth_control = r.depth_control;
     k.stencil = r.stencil;
     k.su_mode = r.su_mode;
-    k.poly_offset[0] = r.poly_offset[0] * scale_;
+    k.poly_offset[0] = r.poly_offset[0] * scale;
     k.poly_offset[1] = r.poly_offset[1];
     bool bound = false;
     for (uint32_t i = 4; i-- > 0;) {
@@ -1783,7 +1903,7 @@ PipelineKey D3D12Backend::KeyOf(const RecipeState& r) const {
         bound = bound || r.colors[i];
     }
     k.ds_format = r.depth ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : 0;
-    k.samples = HostSamples(r.samples);
+    k.samples = r.samples > 1 ? msaa : r.samples;
     k.topology = r.topology;
     k.strip_cut = r.strip_cut ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF : 0;
     return k;
@@ -2095,11 +2215,16 @@ Target* D3D12Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
         rv.Format = t.fmt;
         rv.ViewDimension = t.samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
         dev_->CreateRenderTargetView(t.res.Get(), &rv, Rtv(t.view));
+        if (resource == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+            rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            dev_->CreateRenderTargetView(t.res.Get(), &rv, Rtv(kGammaRtv + t.view));
+        }
         float black[4] = {};
         L().cl->ClearRenderTargetView(Rtv(t.view), black, 0, nullptr);
     }
     // a grown target keeps what was drawn
     if (old.res && t.samples == 1 && old.fmt == t.fmt && old.scale == t.scale) {
+        t.gamma = old.gamma;
         Transition(old.res.Get(), old.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_COPY_DEST);
         D3D12_TEXTURE_COPY_LOCATION dst{t.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
@@ -2175,6 +2300,7 @@ bool RawResolve(const State& s, const ResolveArgs& r, const Target& src) {
 Target* D3D12Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
     Edram sf = ColorSurface(s, i);
     uint32_t width = TargetWidth(s);
+    if (sf.format == kColor8888Gamma) sf.format = 0;  // one target, drawn through a view of either form
     // the integer form of a float target the title made is that target: a title saves a float target by copying
     // its bytes out through the integer form and drawing them back
     if (sf.format == kColor2_10_10_10) {
@@ -2226,7 +2352,7 @@ void D3D12Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
         t.written = steps_;
         t.depth_bytes = 0;
         Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
+        float held[4] = {ClearValue(t, color[0]), ClearValue(t, color[1]), ClearValue(t, color[2]), color[3]};
         L().cl->ClearRenderTargetView(Rtv(t.view), held, count, rects);
     }
 }
@@ -2373,6 +2499,7 @@ Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt, const 
         last.opt = opt;
         last.layouts = layouts;
     }
+    while (lane.exporting && last.variant->building.load(std::memory_order_acquire)) std::this_thread::yield();
     if (last.variant->building.load(std::memory_order_acquire)) {
         Want(last.variant->wanted);
         return nullptr;
@@ -3210,7 +3337,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     made = false;
     // the hooks may pick another copy of a resolve by pass, so with them only tables of plain textures are used again
     bool reuse = true;
-    for (uint32_t i = 0; hooks_ && reuse && i < used; i++) {
+    for (uint32_t i = 0; draw_hooks_ && reuse && i < used; i++) {
         reuse = !FindResolved(xenos::DecodeTextureFetch(t.fetch[i]), info.textures[i], stage, i);
     }
     // the shader and fetch constants of the stage's last draw: its tables again
@@ -3313,12 +3440,13 @@ bool D3D12Backend::BindTargets(const State& s, const ShaderInfo& ps, PipelineKey
         Transition(t->res.Get(), t->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (!b.rt) b.rt = t;
         b.color[i] = t;
-        k.rt_formats[i] = t->fmt;
+        bool gamma = GammaForm(s, i, *t);
+        k.rt_formats[i] = gamma ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : t->fmt;
         while (count < i) {
             k.rt_formats[count] = kNullRtvFormat;
             rtv[count++] = Rtv(kNullRtv);
         }
-        rtv[count++] = Rtv(t->view);
+        rtv[count++] = Rtv(gamma ? kGammaRtv + t->view : t->view);
     }
     Target* ds = nullptr;
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) {
@@ -3784,7 +3912,7 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::UploadStreams(const DrawArgs& a, const S
 void D3D12Backend::BindConstants(const State& s, D3D12_GPU_VIRTUAL_ADDRESS fetch, DrawConstants& c, const Target* rt,
                                  uint32_t blend) {
     static const uint64_t kNone[2] = {};
-    const uint8_t* floats = hooks_ ? hooked_constants_.Edit(*hooks_, s, c, rt, blend) : s.consts;
+    const uint8_t* floats = draw_hooks_ ? hooked_constants_.Edit(*draw_hooks_, s, c, rt, blend) : s.consts;
     BindFloats(kRootVsConsts, floats, s.vs->info.constants);
     BindFloats(kRootPsConsts, floats + kConstBytes, s.ps ? s.ps->info.constants : kNone);
     uint8_t flow[sizeof(FlowConstants)];
@@ -3910,9 +4038,10 @@ void D3D12Backend::RecycleLanes() {
     views_used_[f] = 0;
 }
 
-// a batch draw's targets made, cleared and drawable, its textures uploaded and readable, its samplers made
-void D3D12Backend::Prepare(const State& s) {
-    if (!s.vs || !s.consts || !s.fetch) return;
+// a batch draw's targets made, cleared and drawable, its textures uploaded and readable, its samplers made. False when
+// one of its targets changes form first, which only the first draw's can
+bool D3D12Backend::Prepare(const State& s, bool first) {
+    if (!s.vs || !s.consts || !s.fetch) return true;
     static const ShaderInfo kNoPixelShader;
     // surface, colour and depth infos, then what else picks and sizes the targets
     constexpr uint32_t kTargetInfos = 6;
@@ -3927,6 +4056,7 @@ void D3D12Backend::Prepare(const State& s) {
     if (!targets_prepared_ || regs != prepared_targets_) {
         PipelineKey k;
         Bound b;
+        if (HoldForms(s, first) && !first) return false;
         if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
         BindTargets(s, s.ps ? s.ps->info : kNoPixelShader, k, b);
         prepared_targets_ = regs;
@@ -3934,6 +4064,7 @@ void D3D12Backend::Prepare(const State& s) {
     }
     PrepareTextures(s, s.vs->info, ShaderStage::Vertex, kVsTextures);
     if (s.ps) PrepareTextures(s, s.ps->info, ShaderStage::Pixel, kPsTextures);
+    return true;
 }
 
 void D3D12Backend::PrepareTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots) {
@@ -4038,7 +4169,10 @@ size_t D3D12Backend::DrawOnLanes(size_t first, size_t left, const DrawSource& ge
     ClearPrepared();
     for (size_t i = 0; i < count; i++) {
         get(first + i, batch_[i].first, batch_[i].second);
-        Prepare(*batch_[i].first);
+        if (!Prepare(*batch_[i].first, i == 0)) {
+            count = i;
+            break;
+        }
         // the next batch readies the depth target it fills
         if (PutsDepthBytes(*batch_[i].first)) count = i + 1;
     }
@@ -4087,14 +4221,16 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
-    DrawEnd draw_end{hooks_};
+    if (OnRenderThread()) HoldForms(s, true);  // Prepare did a batch's
+    L().exporting = s.vs->info.memexport || (s.ps && s.ps->info.memexport);
+    DrawEnd draw_end{draw_hooks_};
     DrawArgs edited;
-    if (hooks_) {
-        hooks_->BeginDraw(s);
+    if (draw_hooks_) {
+        draw_hooks_->BeginDraw(s);
         edited = given;
-        if (!hooks_->Geometry(s, edited)) return skip("the game's hooks");
+        if (!draw_hooks_->Geometry(s, edited)) return skip("the game's hooks");
     }
-    const DrawArgs& a = hooks_ ? edited : given;
+    const DrawArgs& a = draw_hooks_ ? edited : given;
     ShaderOptions vs_opt;
     std::copy(std::begin(s.link.export_map), std::end(s.link.export_map), vs_opt.export_map);
     vs_opt.sampler_heap = true;
@@ -4107,7 +4243,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
     FetchAdjust(s, vs_opt, ps_opt);
     PickVariants(s, vs_opt, ps_opt);
-    if (hooks_) {
+    if (draw_hooks_) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);
     }
@@ -4139,7 +4275,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     Bound bound;
     PipelineKey unbound = k;
     if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
-    if (hooks_ && hooks_->Bound(*this, s, TargetsOf(bound))) {
+    if (draw_hooks_ && draw_hooks_->Bound(*this, s, TargetsOf(bound))) {
         k = unbound;
         RingRoom(room, 16);
         BindViews(s, vs->info, ps_info);
@@ -4156,7 +4292,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     if (a.prim == kPrimPointList || a.both_faces) k.su_mode &= ~3u;
     if (!k.ds_format) k.depth_control = 0;
     uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
-    if (hooks_) EditStates(*hooks_, s, k, stencil_ref);
+    if (draw_hooks_) EditStates(*draw_hooks_, s, k, stencil_ref);
     D3D12_PRIMITIVE_TOPOLOGY topo;
     uint32_t count = 0;
     uint32_t min = 0;
@@ -4212,19 +4348,10 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
         bound.rt->draws++;
         bound.rt->soft_draws += soft;
     }
-    // an open query counts scale squared host pixels a title pixel, each with the host's samples
-    const Target* tested = bound.ds ? bound.ds : bound.rt;
-    if (open_queries_ && tested) {
-        float title_samples = float(std::max(tested->surface.samples, 1u));
-        float per_title = bound.scale * bound.scale * float(tested->samples) / title_samples;
-        for (Query& q : queries_) {
-            if (q.open) q.per_title = per_title;
-        }
-    }
     BindConstants(s, UploadStreams(a, vs->info, min, max), c, bound.rt, k.blend[0]);
     float view[4] = {0, 0, std::ceil(bound.w * bound.scale), std::ceil(bound.h * bound.scale)};
     D3D12_RECT sc = HostRect(GuestScissor(s, bound.w, bound.h), bound.scale);
-    if (hooks_) hooks_->Viewport(s, bound.rt ? *bound.rt : *bound.ds, view, sc);
+    if (draw_hooks_) draw_hooks_->Viewport(s, bound.rt ? *bound.rt : *bound.ds, view, sc);
     D3D12_VIEWPORT vp{view[0], view[1], view[2], view[3], 0, 1};
     if (Latch(L().binds.viewport, vp)) L().cl->RSSetViewports(1, &vp);
     if (Latch(L().binds.scissor, sc)) L().cl->RSSetScissorRects(1, &sc);
@@ -4238,6 +4365,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     if (exports) L().cl->SetGraphicsRootUnorderedAccessView(kRootExports, exports);
     bool counted = cap_ && CapQuery();
     if (counted) L().cl->BeginQuery(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(cap_counted_.size()));
+    if (open_queries_) RunQueries(bound.ds ? *bound.ds : *bound.rt);
     L().cl->DrawIndexedInstanced(count, 1, 0, 0, 0);
     if (counted) {
         L().cl->EndQuery(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(cap_counted_.size()));
@@ -4281,9 +4409,9 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
             if (!resolve) CapTexture(cap_dir_, t);
         }
     }
-    if (!hooks_) return;
+    if (!draw_hooks_) return;
     last_draw_ = {&s, &k, vs, &ps_opt, bound.rt ? bound.rt : bound.ds, count};
-    hooks_->Drawn(*this, s);
+    draw_hooks_->Drawn(*this, s);
     last_draw_ = {};
 }
 
@@ -4294,6 +4422,15 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::ExportBuffer(const State& s) {
     std::lock_guard lock(exports_lock_);
     Exports& x = exports_[e.base];
     if (x.buffer && x.buffer->GetDesc().Width < e.Bytes()) outgrown_exports_.push_back(std::move(x.buffer));
+    if (!x.buffer) {
+        auto fits = std::find_if(spare_exports_.begin(), spare_exports_.end(), [&](const Exports& spare) {
+            return spare.buffer->GetDesc().Width >= e.Bytes();
+        });
+        if (fits != spare_exports_.end()) {
+            x = std::move(*fits);
+            spare_exports_.erase(fits);
+        }
+    }
     if (!x.buffer) {
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0};
         D3D12_RESOURCE_DESC bd = BufferDesc(std::max<uint64_t>(std::bit_ceil(e.Bytes()), 1 << 16));
@@ -4308,20 +4445,21 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::ExportBuffer(const State& s) {
         std::memset(x.map, kExportUnwritten, size_t(bd.Width));
     }
     x.stream = e;
-    x.pending = true;
     return x.buffer->GetGPUVirtualAddress();
 }
 
 void D3D12Backend::ReadExports(uint32_t) {
+    if (exports_.empty()) return;
     Kick();
     WaitFence(fence_value_);
     for (auto& [base, x] : exports_) {
-        if (!x.pending) continue;
+        if (!x.buffer) continue;
         uint32_t written = PackExports(x.stream, x.map);
         if (cap_) CapExports(cap_, cap_i_++, x.stream, written);
         std::memset(x.map, kExportUnwritten, x.stream.Bytes());
-        x.pending = false;
+        spare_exports_.push_back(std::move(x));
     }
+    exports_.clear();
     outgrown_exports_.clear();
 }
 
@@ -4344,19 +4482,21 @@ void D3D12Backend::Clear(const State& s, uint32_t flags, const float color[4], f
                      color[0], color[1], color[2], color[3], z, stencil, r.x1, r.y1, r.x2, r.y2);
         CapState(s);
     }
-    auto clear = [&](Target* t, uint32_t which) {
+    auto clear = [&](Target* t, uint32_t which, uint32_t i) {
         if (!t) return;
         if (cap_ && !t->depth) CapStep(t);
+        float held[4];
+        HeldColor(s, i, *t, color, held);
         D3D12_RECT host = HostRect(r, t->scale);
-        ClearTarget(*t, which, color, z, uint8_t(stencil), whole ? nullptr : &host, whole ? 0 : 1);
-        if (whole) ClearSpan(*t, which, color, z, uint8_t(stencil));
+        ClearTarget(*t, which, held, z, uint8_t(stencil), whole ? nullptr : &host, whole ? 0 : 1);
+        if (whole) ClearSpan(*t, which, held, z, uint8_t(stencil));
     };
     for (uint32_t i = 0; i < 4; i++) {
-        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i);
+        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i, i);
     }
     if (!(flags & (kClearZ | kClearStencil))) return;
     PutDepth(s);
-    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
+    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil), 0);
 }
 
 // integer formats the host holds as floats, the value an integer fetch reads
@@ -4439,6 +4579,7 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         dst.soft = from->draws && from->soft_draws == from->draws;
         from->draws = 0;
         from->soft_draws = 0;
+        HoldForm(*from, false);
         if (dst.res) CopyResolve(*from, dst, r, halved != nullptr);
         if (dst.depth && r.dst_faces == 1 && r.dst_levels == 1 && byte_reads_.contains(r.dst_base)) {
             Resolved& bytes = EnsureDepthBytes(key, w, h, from->scale);
@@ -4458,8 +4599,10 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         bool whole = c.x1 <= 0 && c.y1 <= 0 && c.x2 >= int32_t(TargetWidth(s)) && c.y2 >= int32_t(height);
         D3D12_RECT host = HostRect(c, src->scale);
         uint8_t stencil = uint8_t(r.clear_stencil);
-        ClearTarget(*src, r.clear, r.clear_color, r.clear_z, stencil, whole ? nullptr : &host, whole ? 0 : 1);
-        if (whole) ClearSpan(*src, r.clear, r.clear_color, r.clear_z, stencil);
+        float held[4];
+        HeldColor(s, r.source < 4 ? r.source : 0, *src, r.clear_color, held);
+        ClearTarget(*src, r.clear, held, r.clear_z, stencil, whole ? nullptr : &host, whole ? 0 : 1);
+        if (whole) ClearSpan(*src, r.clear, held, r.clear_z, stencil);
     }
 }
 
@@ -5141,29 +5284,7 @@ void D3D12Backend::Present(const uint32_t front[6]) {
         fps_start_ = now;
     }
     if (diag::Perf()) LogPerf();
-    bool remade = false;
-    if (float scale = app::RenderScale(guest_h_); scale != scale_) {
-        Submit(true);
-        DropTargets();
-        scale_ = scale;
-        remade = true;
-        LOGR("D3D12: render scale %.3f", scale_);
-    }
-    if (app::Get().msaa != msaa_set_) {
-        Submit(true);
-        DropTargets();
-        msaa_set_ = app::Get().msaa;
-        msaa_ = Samples(msaa_set_);
-        remade = true;
-    }
-    if (remade) LoadPipelines();
-    if (!hooks_) return;
-    if (hooks_->Settings()) {
-        Submit(true);
-        DropTargets();
-        remade = true;
-    }
-    if (remade) ResetHooks();
+    ApplySettings();
 }
 
 // Passes
@@ -5736,14 +5857,25 @@ void D3D12Backend::CapSave(ID3D12Resource* res, D3D12_RESOURCE_STATES& state, DX
 void D3D12Backend::BeginQuery(uint32_t q) {
     q %= kQueryCount;
     if (!queries_[q].open) open_queries_++;
+    if (queries_[q].running) StopQuery(q);
     queries_[q] = {0, true};
-    L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
+}
+
+void D3D12Backend::RunQueries(const Target& tested) {
+    for (uint32_t q = 0; q < kQueryCount; q++) {
+        if (!queries_[q].open) continue;
+        queries_[q].per_title = tested.SamplesPerTitle();
+        if (std::exchange(queries_[q].running, true)) continue;
+        L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
+    }
 }
 
 void D3D12Backend::EndQuery(uint32_t q) {
     q %= kQueryCount;
     if (!queries_[q].open) return;
+    if (!queries_[q].running) L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);  // counts none
     queries_[q].open = false;
+    queries_[q].running = false;
     open_queries_--;
     StopQuery(q);
     // resolved in the next submission
@@ -5772,16 +5904,16 @@ bool D3D12Backend::ReadQuery(uint32_t q, uint64_t& count) {
 // submit that waits is counted in parts
 void D3D12Backend::PauseQueries() {
     for (uint32_t q = 0; open_queries_ && q < kQueryCount; q++) {
-        if (queries_[q].open) StopQuery(q);
+        if (queries_[q].running) StopQuery(q);
     }
 }
 
 void D3D12Backend::ResumeQueries() {
     for (uint32_t q = 0; open_queries_ && q < kQueryCount; q++) {
-        if (!queries_[q].open) continue;
+        if (!queries_[q].running) continue;
         uint64_t part = 0;
         if (ReadQuery(q, part)) queries_[q].counted += part;
-        L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
+        queries_[q].running = false;
     }
 }
 
@@ -5796,8 +5928,7 @@ bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
     LandCpuReads();
     uint64_t count = 0;
     if (!ReadQuery(q, count)) return false;
-    // as the title's own samples, a part of one still counted
-    samples = uint32_t(std::min<double>(std::ceil(double(query.counted + count) / query.per_title), UINT32_MAX));
+    samples = TitleSamples(query.counted + count, query.per_title);
     return true;
 }
 

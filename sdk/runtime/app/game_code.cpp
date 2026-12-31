@@ -24,6 +24,8 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "cpu/dispatch.h"
+#include "gpu/backend.h"
+#include "gpu/embedded.h"
 #include "gpu/recipes.h"
 #include "xdk/shader_files.h"
 #include "hook_exports.h"  // exports the [[hook]] functions the DLL imports
@@ -1046,19 +1048,22 @@ bool ReadShaderFile(const GameFiles& game, const char* path, std::vector<uint8_t
         out.assign(std::istreambuf_iterator<char>(f), {});
         return true;
     }
+    std::string on_disc = path;
+    std::replace(on_disc.begin(), on_disc.end(), '/', '\\');
     const kernel::Disc* disc = kernel::MountedDisc();
-    return disc && disc->Load(path, out);
+    return disc && disc->Load(on_disc, out);
 }
 
 void AddGameShaders(const GameFiles& game) {
+    const gpu::Embedded& own = gpu::EmbeddedCache();
     std::vector<uint8_t> bytes;
-    for (const char* path : kGame.shader_files) {
-        if (ReadShaderFile(game, path, bytes)) d3d::AddPixelShaders(bytes);
+    for (const char* path : own.files) {
+        if (ReadShaderFile(game, path, bytes)) d3d::AddShaders(bytes);
         else LOGR("Shaders: %s not found", path);
     }
     // Boot tells the player when it does not load
-    if (kGame.shaders_in_xex && kernel::LoadTitleImage(game.xex, game.update, IMAGE_XEX)) {
-        d3d::AddPixelShaders(kernel::LoadedImage().memory);
+    if (own.xex && kernel::LoadTitleImage(game.xex, game.update, IMAGE_XEX)) {
+        d3d::AddShaders(kernel::LoadedImage().memory);
     }
 }
 
@@ -1066,15 +1071,20 @@ void AddGameShaders(const GameFiles& game) {
 
 void PrepareShaders(const GameFiles& game) {
     int64_t start = NowMs();
-    AddGameShaders(game);
-    int64_t read = NowMs() - start;
+    gpu::g_half_pixel_offset = kGame.half_pixel_offset;
+    if (gpu::EmbeddedCache().half_pixel_offset != kGame.half_pixel_offset) {
+        LOGE("Shaders: half_pixel_offset is not the same in game.toml and game_info.cpp, the executable's go unused");
+    }
+    bool read = !gpu::Recipes::FilesKnown();
+    if (read) AddGameShaders(game);
     Renderer r = Get().renderer;
-    gpu::ShaderTarget chosen = r == Renderer::Vulkan  ? gpu::ShaderTarget::Spirv
-                               : r == Renderer::D3D11 ? gpu::ShaderTarget::Dxbc
-                                                      : gpu::ShaderTarget::Dxil;
-    std::vector<gpu::ShaderBuild> builds = gpu::Recipes::Shared().Missing(chosen);
-    LOGR("Shaders: %zu to build, looked up in %lld ms, %lld of them reading the game's files", builds.size(),
-         static_cast<long long>(NowMs() - start), static_cast<long long>(read));
+    g_shaders.target = r == Renderer::Vulkan  ? gpu::ShaderTarget::Spirv
+                       : r == Renderer::D3D11 ? gpu::ShaderTarget::Dxbc
+                                              : gpu::ShaderTarget::Dxil;
+    auto barycentrics = [r] { return gpu::Barycentrics(r); };
+    std::vector<gpu::ShaderBuild> builds = gpu::Recipes::Shared().Missing(g_shaders.target, barycentrics);
+    LOGR("Shaders: %zu to build, looked up in %lld ms%s", builds.size(), static_cast<long long>(NowMs() - start),
+         read ? " with the game's files" : "");
     if (builds.empty()) return;
     g_shaders.total = builds.size();
     unsigned count = ShaderThreads(builds.size());
@@ -1085,7 +1095,6 @@ void PrepareShaders(const GameFiles& game) {
     for (unsigned t = 0; t < count; t++) {
         threads.emplace_back([&] {
             for (size_t i; !g_shaders.cancel && (i = next++) < builds.size();) {
-                g_shaders.target = builds[i].target;
                 if (!builds[i].Run()) g_shaders.failed++;
                 g_shaders.done++;
             }
@@ -1107,9 +1116,8 @@ void PrepareShaders(const GameFiles& game) {
     }
     for (std::thread& t : threads) t.join();
     CloseHandle(done);
-    LOGR("Shaders: %zu of %zu built for the three renderers (%zu failed) on %u threads in %lld ms",
-         g_shaders.done.load(), builds.size(), g_shaders.failed.load(), count,
-         static_cast<long long>(NowMs() - start));
+    LOGR("Shaders: %zu of %zu built (%zu failed) on %u threads in %lld ms", g_shaders.done.load(), builds.size(),
+         g_shaders.failed.load(), count, static_cast<long long>(NowMs() - start));
 }
 
 int Choose(const wchar_t* heading, const std::vector<std::wstring>& choices) {
